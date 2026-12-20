@@ -9,19 +9,16 @@ from pathlib import Path
 import subprocess
 import sys
 
-
 DEFAULT_MODEL = (
   "https://huggingface.co/lmstudio-community/SmolLM2-135M-Instruct-GGUF/resolve/"
   "b9a82130400d025dd4b52aa03e3542e4be36cc30/SmolLM2-135M-Instruct-Q8_0.gguf"
 )
-
 
 def positive_int(value: str) -> int:
   parsed = int(value)
   if parsed <= 0:
     raise argparse.ArgumentTypeError("must be greater than zero")
   return parsed
-
 
 def main() -> int:
   project_root = Path(__file__).resolve().parents[1]
@@ -105,7 +102,6 @@ def main() -> int:
   print("tinygrad will fetch the weights if they are not cached.", flush=True)
   print("command:", " ".join(command), flush=True)
   return subprocess.run(command, env=env, check=False).returncode
-
 
 if __name__ == "__main__":
   raise SystemExit(main())

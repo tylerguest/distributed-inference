@@ -26,6 +26,6 @@ python3 scripts/probe_model.py --device CUDA:PTX
 
 ## Code style
 
-Python follows tinygrad's 2-space indentation and 150-character line limit. The repository Ruff configuration enforces the style; run `ruff format .` and `ruff check .` before committing code.
+Python follows tinygrad's 2-space indentation, 150-character line limit, and compact blank-line style: one blank line between top-level blocks and no trailing blank line. Run `ruff check .` before committing; keep this spacing when editing because Ruff's formatter expands top-level separation.
 
 Detailed design notes, architecture pages, and the staged roadmap are in the local `roadmap/` directory. That directory is intentionally ignored by this implementation repository.

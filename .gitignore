@@ -1,0 +1,14 @@
+# Planning artifacts and visual explorations are kept outside the implementation repository.
+/roadmap/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local model artifacts
+models/
+*.gguf

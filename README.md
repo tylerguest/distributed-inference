@@ -24,6 +24,14 @@ To use tinygrad's PTX renderer on CUDA:
 python3 scripts/probe_model.py --device CUDA:PTX
 ```
 
+To start tinygrad's OpenAI-compatible chat server on localhost:
+
+```bash
+.venv/bin/python scripts/probe_model.py --device CUDA:PTX --serve
+```
+
+It serves `/v1/models` and `/v1/chat/completions` on `http://127.0.0.1:8000`. Press Ctrl+C to stop it.
+
 ## Code style
 
 Python follows tinygrad's 2-space indentation, 150-character line limit, and compact blank-line style: one blank line between top-level blocks and no trailing blank line. Run `ruff check .` before committing; keep this spacing when editing because Ruff's formatter expands top-level separation.

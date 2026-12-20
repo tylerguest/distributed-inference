@@ -45,6 +45,14 @@ def main() -> int:
     help="tokens to decode after prefill (default: 8)",
   )
   parser.add_argument(
+    "--serve",
+    nargs="?",
+    const=8000,
+    type=positive_int,
+    metavar="PORT",
+    help="run the OpenAI-compatible server on localhost (default port: 8000)",
+  )
+  parser.add_argument(
     "--max-context",
     type=positive_int,
     default=1024,
@@ -93,13 +101,16 @@ def main() -> int:
     args.model,
     "--max_context",
     str(args.max_context),
-    "--benchmark",
-    f"{args.prefill_tokens},{args.decode_tokens}",
   ]
   print(f"tinygrad model probe: {args.model}", flush=True)
   print(f"device: {args.device}", flush=True)
-  print(f"prefill budget: {args.prefill_tokens}; decode tokens: {args.decode_tokens}", flush=True)
   print("tinygrad will fetch the weights if they are not cached.", flush=True)
+  if args.serve is not None:
+    command.extend(["--host", "127.0.0.1", "--serve", str(args.serve)])
+    print(f"serving locally at http://127.0.0.1:{args.serve}", flush=True)
+  else:
+    command.extend(["--benchmark", f"{args.prefill_tokens},{args.decode_tokens}"])
+    print(f"prefill budget: {args.prefill_tokens}; decode tokens: {args.decode_tokens}", flush=True)
   print("command:", " ".join(command), flush=True)
   return subprocess.run(command, env=env, check=False).returncode
 

@@ -57,6 +57,9 @@ class PoolGateway:
     self._idempotency: OrderedDict[str, IdempotencyRecord] = OrderedDict()
     self._idempotency_lock = Lock()
     self._idempotency_bytes = 0
+    self._status_lock = Lock()
+    self._active_requests = 0
+    self._last_stage_events: dict[str, dict[str, Any]] = {}
 
   def _messages(self, value: Any) -> list[dict[str, str]]:
     if not isinstance(value, list) or not value:
@@ -120,10 +123,45 @@ class PoolGateway:
     return PreparedChat(prompt_ids, max_tokens, model, body.get("stream", False), include_usage)
 
   def generate(self, request: PreparedChat, request_id: str) -> Iterator[int]:
-    for token in self.route.generate(request.prompt_ids, request.max_tokens, stop_token_id=self.tokenizer.eos_id, request_id=request_id):
+    for token in self.route.generate(request.prompt_ids, request.max_tokens, stop_token_id=self.tokenizer.eos_id, request_id=request_id,
+                                     on_event=self.record_stage_event):
       if self.tokenizer.is_end(token):
         return
       yield token
+
+  def record_stage_event(self, event: Any) -> None:
+    with self._status_lock:
+      self._last_stage_events[event.range_id] = {"operation": event.operation, "step": event.step, "position": event.position,
+        "next_position": event.next_position, "output_shape": event.output_shape, "elapsed_ms": round(event.elapsed_ms, 2)}
+
+  def request_started(self) -> None:
+    with self._status_lock:
+      self._active_requests += 1
+
+  def request_finished(self) -> None:
+    with self._status_lock:
+      self._active_requests -= 1
+
+  def status(self) -> dict[str, Any]:
+    with self._status_lock:
+      active_requests, last_events = self._active_requests, self._last_stage_events.copy()
+    workers = []
+    for worker in self.route.workers:
+      spec = worker.spec
+      process = getattr(worker, "_process", None)
+      try:
+        loaded = process.is_alive() if process is not None else worker.health().loaded
+      except (ConnectionError, OSError, StageError, TimeoutError):
+        loaded = False
+      memory = worker.memory_usage() if callable(getattr(worker, "memory_usage", None)) else None
+      workers.append({"id": spec.address.range_id, "start_block": spec.start_block, "end_block": spec.end_block,
+        "input_kind": spec.input_kind, "output_kind": spec.output_kind, "status": "busy" if loaded and active_requests else
+        "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
+    block_count = max((worker["end_block"] for worker in workers), default=0)
+    route_status = "degraded" if any(worker["status"] == "offline" for worker in workers) else "busy" if active_requests else "ready"
+    return {"status": route_status,
+      "model": self.model_id, "backend": "CPU", "transport": "loopback TCP", "block_count": block_count,
+      "max_context": self.route.max_context, "active_requests": active_requests, "worker_count": len(workers), "workers": workers}
 
   def claim_idempotency(self, key: str | None, fingerprint: str) -> Any:
     if key is None:
@@ -244,9 +282,20 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
     self._send_json({"error": value}, error.status)
 
   def do_GET(self) -> None:
-    if self.path == "/v1/models":
+    path = self.path.partition("?")[0]
+    if path in ("/", "/dashboard"):
+      encoded = Path(__file__).with_name("dashboard.html").read_bytes()
+      self.send_response(200)
+      self.send_header("Content-Type", "text/html; charset=utf-8")
+      self.send_header("Content-Length", str(len(encoded)))
+      self.send_header("Cache-Control", "no-store")
+      self.end_headers()
+      self.wfile.write(encoded)
+    elif path == "/api/status":
+      self._send_json(self.server.service.status())
+    elif path == "/v1/models":
       self._send_json({"object": "list", "data": [{"id": self.server.service.model_id, "object": "model"}]})
-    elif self.path == "/health":
+    elif path == "/health":
       self._send_json({"status": "ok", "model": self.server.service.model_id})
     else:
       self._send_error(GatewayError("endpoint not found", status=404, code="not_found"))
@@ -417,6 +466,7 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
         self._send_error(GatewayError("the local Pool route is busy", status=429, code="server_busy"))
         return
       admitted = True
+      self.server.service.request_started()
       if prepared.stream:
         finished, events = self._stream(prepared, request_id, created)
         if finished:
@@ -443,6 +493,7 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
       if idempotency_claimed:
         self.server.service.abort_idempotency(idempotency_key)
       if admitted:
+        self.server.service.request_finished()
         self.server.service.admission.release()
 
 class PoolHTTPServer(ThreadingHTTPServer):
@@ -459,6 +510,7 @@ def main() -> int:
   parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8001)
+  parser.add_argument("--shards", type=int, default=2, help="number of contiguous CPU worker ranges (up to one per block)")
   parser.add_argument("--max-active-requests", type=int, default=1)
   parser.add_argument("--max-request-bytes", type=int, default=1_048_576)
   parser.add_argument("--default-max-tokens", type=int, default=32)
@@ -474,7 +526,7 @@ def main() -> int:
     from tinygrad.llm.tokenizer import SimpleTokenizer
 
     tokenizer = SimpleTokenizer.from_gguf_kv(gguf_parse(args.gguf)[0])
-    route_specs = cpu_specs(manifest, digest)
+    route_specs = cpu_specs(manifest, digest, args.shards)
     if any(spec.max_context != manifest["proof"]["max_context"] for spec in route_specs):
       raise ValueError("worker route context differs from the manifest")
     with ExitStack() as stack:

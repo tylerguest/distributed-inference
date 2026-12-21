@@ -102,6 +102,10 @@ Start the local two-worker API with:
 python3 -u -m pool.gateway --host 127.0.0.1 --port 8001
 ```
 
+Open the user dashboard at `http://127.0.0.1:8001/`. It shows the configured worker ranges, live process status and memory, recent stage timings, and a chat
+panel that streams through the same API. `GET /api/status` supplies the local runtime details. The dashboard labels this accurately as a single-host proof;
+there is no catalog or public peer discovery behind it yet. Pass `--shards 30` to launch one worker process per SmolLM2 block instead of the default two.
+
 It serves `GET /v1/models`, non-streaming `POST /v1/chat/completions`, and streamed SSE chat completions. The model's GGUF chat template and tokenizer
 format messages before they enter the worker route. This first slice accepts text messages, greedy `temperature: 0`, and one active completion; unsupported
 sampling and tool parameters return structured errors. It caps request bodies at 1 MiB and returns HTTP 429 while the single route is busy. Jinja2 must be

@@ -1,0 +1,992 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f6f4">
+  <title>Pool — Local dashboard</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #172624;
+      --muted: #72807e;
+      --faint: #97a29f;
+      --line: #e2e9e5;
+      --canvas: #f4f6f4;
+      --panel: #fff;
+      --teal: #16816f;
+      --teal-dark: #116858;
+      --teal-soft: #e4f3ee;
+      --blue: #477aa3;
+      --blue-soft: #edf4f8;
+      --amber: #a76b24;
+      --amber-soft: #fbf2e4;
+      --red: #b64f49;
+      --red-soft: #f9ecea;
+      --shadow: 0 10px 30px rgba(28, 48, 42, .045);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: var(--canvas); font-size: 13px; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    .shell { min-height: 100vh; display: grid; grid-template-columns: 228px minmax(0, 1fr); }
+    .sidebar { display: flex; flex-direction: column; padding: 20px 14px 16px; background: #fff; border-right: 1px solid var(--line); }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 1px 8px 32px;
+      color: var(--ink);
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 780;
+      letter-spacing: -.035em;
+    }
+    .brand-mark {
+      display: grid;
+      place-items: center;
+      width: 31px;
+      height: 31px;
+      border-radius: 10px;
+      color: white;
+      background: #193a35;
+      font-weight: 850;
+    }
+    .nav-label { margin: 0 10px 8px; color: #9aa5a2; font-size: 9px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+    .nav { display: grid; gap: 4px; }
+    .nav a {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-height: 38px;
+      padding: 0 11px;
+      border-radius: 9px;
+      color: #596965;
+      text-decoration: none;
+      font-size: 11px;
+    }
+    .nav a:hover { color: var(--ink); background: #f4f7f5; }
+    .nav a[aria-current="page"] { color: var(--teal-dark); background: var(--teal-soft); font-weight: 720; }
+    .nav-icon { display: grid; place-items: center; width: 17px; color: #7c8a86; font-size: 13px; }
+    .sidebar-spacer { flex: 1; min-height: 28px; }
+    .scope-card { padding: 12px; margin: 0 3px 13px; border: 1px solid #e8eeea; border-radius: 11px; background: #f7f9f7; }
+    .scope-line { display: flex; align-items: center; gap: 7px; font-size: 10px; font-weight: 740; }
+    .scope-card p { margin: 7px 0 0; color: var(--muted); font-size: 9px; line-height: 1.5; }
+    .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #58a782; box-shadow: 0 0 0 3px #e2f2e9; }
+    .dot.offline { background: #c46c62; box-shadow: 0 0 0 3px #f5e7e5; }
+    .node-card { display: flex; align-items: center; gap: 9px; padding: 13px 5px 0; border-top: 1px solid var(--line); }
+    .node-avatar {
+      display: grid;
+      place-items: center;
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      color: #42675d;
+      background: #e8f0eb;
+      font-weight: 800;
+      font-size: 10px;
+    }
+    .node-card strong { display: block; font-size: 10px; }
+    .node-card small { display: block; margin-top: 2px; color: var(--muted); font-size: 8px; }
+    .main { min-width: 0; }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      height: 58px;
+      padding: 0 30px;
+      background: rgba(255, 255, 255, .86);
+      border-bottom: 1px solid var(--line);
+    }
+    .breadcrumb { color: var(--muted); font-size: 10px; }
+    .breadcrumb b { color: var(--ink); font-weight: 680; }
+    .top-actions { display: flex; align-items: center; gap: 9px; }
+    .connection-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 9px;
+      border: 1px solid #dceae2;
+      border-radius: 99px;
+      color: #397b60;
+      background: #f2f8f4;
+      font-size: 9px;
+      font-weight: 730;
+    }
+    .connection-pill.offline { border-color: #f0d9d5; color: var(--red); background: #fff8f7; }
+    .button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 33px;
+      padding: 0 11px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      color: #445652;
+      background: #fff;
+      font-size: 10px;
+      font-weight: 650;
+      transition: background .14s ease, border-color .14s ease, transform .14s ease;
+    }
+    .button:hover { border-color: #b7cbc2; background: #fbfdfc; }
+    .button:active { transform: translateY(1px); }
+    .button.primary { border-color: var(--teal); color: #fff; background: var(--teal); }
+    .button.primary:hover { border-color: var(--teal-dark); background: var(--teal-dark); }
+    .button:disabled { cursor: wait; opacity: .64; }
+    .content { width: min(1320px, 100%); padding: 28px 30px 48px; margin: 0 auto; }
+    .intro { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
+    .eyebrow { color: var(--teal); font-size: 9px; font-weight: 850; letter-spacing: .15em; text-transform: uppercase; }
+    h1 { margin: 6px 0 6px; font-size: clamp(23px, 3vw, 30px); font-weight: 760; letter-spacing: -.05em; line-height: 1.08; }
+    .intro p { max-width: 610px; margin: 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
+    .intro-actions { display: flex; align-items: center; gap: 8px; }
+    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin-bottom: 17px; }
+    .stat {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+      min-height: 76px;
+      padding: 13px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: var(--panel);
+      box-shadow: var(--shadow);
+    }
+    .stat-icon {
+      display: grid;
+      place-items: center;
+      flex: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      color: var(--teal);
+      background: var(--teal-soft);
+      font-size: 14px;
+    }
+    .stat:nth-child(2) .stat-icon { color: var(--blue); background: var(--blue-soft); }
+    .stat:nth-child(3) .stat-icon { color: var(--amber); background: var(--amber-soft); }
+    .stat:nth-child(4) .stat-icon { color: #705b9a; background: #f0edf7; }
+    .stat-copy { min-width: 0; }
+    .stat-copy strong {
+      display: block;
+      overflow: hidden;
+      font-size: 17px;
+      font-weight: 760;
+      letter-spacing: -.04em;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .stat-copy span { display: block; margin-top: 3px; color: var(--muted); font-size: 9px; }
+    .dashboard-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(320px, .85fr); align-items: start; gap: 14px; }
+    .column { display: grid; min-width: 0; gap: 14px; }
+    .panel {
+      min-width: 0;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--panel);
+      box-shadow: var(--shadow);
+    }
+    .panel-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 15px 16px 13px;
+      border-bottom: 1px solid #edf1ee;
+    }
+    .panel-head h2 { margin: 0; font-size: 12px; font-weight: 760; letter-spacing: -.015em; }
+    .panel-head p { margin: 4px 0 0; color: var(--muted); font-size: 9px; line-height: 1.45; }
+    .panel-body { padding: 14px 16px 16px; }
+    .model-hero { display: flex; align-items: flex-start; gap: 12px; }
+    .model-mark {
+      display: grid;
+      place-items: center;
+      flex: none;
+      width: 38px;
+      height: 38px;
+      border: 1px solid #d5e8df;
+      border-radius: 11px;
+      color: var(--teal-dark);
+      background: #eaf5ef;
+      font-weight: 850;
+      font-size: 16px;
+    }
+    .model-copy { min-width: 0; flex: 1; }
+    .model-copy h3 { margin: 1px 0 3px; font-size: 13px; letter-spacing: -.025em; }
+    .model-copy p { margin: 0; color: var(--muted); font-size: 9px; }
+    .model-state {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 7px;
+      border-radius: 99px;
+      color: #398064;
+      background: var(--teal-soft);
+      font-size: 8px;
+      font-weight: 730;
+    }
+    .model-details {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      padding-top: 13px;
+      margin-top: 13px;
+      border-top: 1px solid #edf1ee;
+    }
+    .detail-label { display: block; color: var(--faint); font-size: 8px; text-transform: uppercase; letter-spacing: .08em; }
+    .detail-value { display: block; margin-top: 4px; color: #354844; font-size: 10px; font-weight: 690; }
+    .route-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 11px;
+      border: 1px solid #e4ece7;
+      border-radius: 9px;
+      background: #f8faf8;
+    }
+    .route-summary strong { display: block; font-size: 9px; }
+    .route-summary small { display: block; margin-top: 3px; color: var(--muted); font-size: 8px; }
+    .route-summary .badge { flex: none; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 7px;
+      border-radius: 99px;
+      color: #367e5f;
+      background: #e8f4eb;
+      font-size: 8px;
+      font-weight: 740;
+      white-space: nowrap;
+    }
+    .badge.busy { color: var(--amber); background: var(--amber-soft); }
+    .badge.offline { color: var(--red); background: var(--red-soft); }
+    .route-flow-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 13px 1px 8px;
+      color: #657570;
+      font-size: 8px;
+      font-weight: 720;
+    }
+    .route-flow-label span:last-child { color: var(--faint); font-weight: 550; }
+    .route-list { position: relative; display: grid; gap: 7px; }
+    .route-stage {
+      position: relative;
+      display: grid;
+      grid-template-columns: 27px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      padding: 9px 10px;
+      border: 1px solid #e4ece7;
+      border-radius: 9px;
+      background: #fff;
+    }
+    .route-stage::after {
+      content: "";
+      position: absolute;
+      z-index: 0;
+      top: calc(100% + 1px);
+      left: 22px;
+      width: 1px;
+      height: 6px;
+      background: #cbdcd3;
+    }
+    .route-stage:last-child::after { display: none; }
+    .stage-index {
+      position: relative;
+      z-index: 1;
+      display: grid;
+      place-items: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      color: var(--teal-dark);
+      background: var(--teal-soft);
+      font-size: 8px;
+      font-weight: 820;
+    }
+    .route-stage:nth-child(2n) .stage-index { color: var(--blue); background: var(--blue-soft); }
+    .route-stage:last-child .stage-index { color: var(--amber); background: var(--amber-soft); }
+    .stage-main { min-width: 0; }
+    .stage-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .stage-title strong { overflow: hidden; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+    .stage-title small { color: var(--muted); font-size: 8px; white-space: nowrap; }
+    .stage-sub { overflow: hidden; margin-top: 3px; color: var(--muted); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+    .stage-meta { display: flex; align-items: center; gap: 10px; color: #71817b; font-size: 8px; text-align: right; white-space: nowrap; }
+    .stage-meta b { color: #425751; font-weight: 690; }
+    .stage-activity { color: var(--teal-dark); }
+    .route-empty {
+      padding: 22px 12px;
+      border: 1px dashed #d8e2dc;
+      border-radius: 9px;
+      color: var(--muted);
+      background: #fafcfb;
+      font-size: 10px;
+      text-align: center;
+    }
+    .route-foot {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding-top: 11px;
+      margin-top: 10px;
+      border-top: 1px solid #edf1ee;
+      color: var(--muted);
+      font-size: 8px;
+      line-height: 1.5;
+    }
+    .route-foot b { color: #52645e; }
+    .chat-panel { display: flex; flex-direction: column; min-height: 455px; }
+    .chat-head-tools { display: flex; align-items: center; gap: 7px; }
+    .chat-log {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 250px;
+      max-height: 460px;
+      overflow-y: auto;
+      padding: 13px 15px;
+      background: #fbfcfb;
+    }
+    .chat-empty {
+      display: grid;
+      place-items: center;
+      flex: 1;
+      min-height: 200px;
+      padding: 20px;
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.55;
+      text-align: center;
+    }
+    .empty-icon {
+      display: grid;
+      place-items: center;
+      width: 37px;
+      height: 37px;
+      margin: 0 auto 9px;
+      border: 1px solid #dce9e2;
+      border-radius: 12px;
+      color: var(--teal);
+      background: var(--teal-soft);
+      font-size: 15px;
+    }
+    .message { display: grid; grid-template-columns: 23px minmax(0, 1fr); align-items: start; gap: 8px; max-width: 100%; }
+    .message.user { align-self: end; width: min(92%, 420px); grid-template-columns: minmax(0, 1fr) 23px; }
+    .message.user .message-avatar { grid-column: 2; grid-row: 1; color: #586983; background: #eaf0f5; }
+    .message.user .message-content { grid-column: 1; grid-row: 1; justify-self: end; border-color: #dfe9e3; background: #eef6f1; }
+    .message-avatar {
+      display: grid;
+      place-items: center;
+      width: 23px;
+      height: 23px;
+      border-radius: 7px;
+      color: var(--teal-dark);
+      background: var(--teal-soft);
+      font-size: 8px;
+      font-weight: 820;
+    }
+    .message-content {
+      min-width: 0;
+      padding: 9px 10px;
+      border: 1px solid #e6ece8;
+      border-radius: 3px 10px 10px;
+      background: #fff;
+      color: #344641;
+      font-size: 10px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .message-meta { margin-top: 4px; color: #9aa5a1; font-size: 7px; }
+    .chat-form {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: end;
+      gap: 8px;
+      padding: 11px;
+      border-top: 1px solid var(--line);
+      background: #fff;
+    }
+    .prompt-wrap { min-width: 0; }
+    .prompt-wrap textarea {
+      display: block;
+      width: 100%;
+      min-height: 47px;
+      max-height: 120px;
+      resize: vertical;
+      padding: 10px;
+      outline: none;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      color: var(--ink);
+      background: #fff;
+      font-size: 10px;
+      line-height: 1.4;
+    }
+    .prompt-wrap textarea:focus { border-color: #85b7a7; box-shadow: 0 0 0 3px rgba(22, 129, 111, .08); }
+    .chat-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 7px; }
+    .chat-controls small { color: var(--faint); font-size: 8px; }
+    .token-select {
+      min-height: 27px;
+      padding: 0 6px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      color: #667671;
+      background: white;
+      font-size: 8px;
+    }
+    .send-button { min-height: 34px; padding: 0 12px; }
+    .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+    .info-box { min-width: 0; padding: 10px; border: 1px solid #e8eeea; border-radius: 8px; background: #fafcfb; }
+    .info-box span { display: block; color: var(--faint); font-size: 8px; text-transform: uppercase; letter-spacing: .08em; }
+    .info-box strong {
+      display: block;
+      overflow: hidden;
+      margin-top: 5px;
+      color: #3d504a;
+      font-size: 9px;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .endpoint-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 10px;
+      border: 1px solid #e7ede9;
+      border-radius: 8px;
+      background: #f9fbfa;
+    }
+    .endpoint-row code { overflow: hidden; color: #40534c; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+    .endpoint-row button {
+      flex: none;
+      width: 27px;
+      height: 27px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      color: #62736d;
+      background: white;
+      font-size: 11px;
+    }
+    .endpoint-model { margin-top: 7px; color: var(--muted); font-size: 8px; }
+    .endpoint-model code { color: #495c55; }
+    .notice {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 10px 11px;
+      border: 1px solid #eee4d2;
+      border-radius: 8px;
+      color: #80652f;
+      background: #fffbf4;
+      font-size: 8px;
+      line-height: 1.5;
+    }
+    .notice-icon { flex: none; font-weight: 850; }
+    .notice b { color: #664d1c; }
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 2px 0;
+      color: var(--faint);
+      font-size: 8px;
+    }
+    .loading { color: var(--muted); font-size: 9px; }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 10;
+      padding: 10px 13px;
+      transform: translateY(7px);
+      border-radius: 8px;
+      color: #fff;
+      background: #193a35;
+      box-shadow: 0 8px 24px rgba(20, 40, 35, .18);
+      font-size: 10px;
+      opacity: 0;
+      pointer-events: none;
+      transition: .18s ease;
+    }
+    .toast.show { transform: none; opacity: 1; }
+    @media (max-width: 1050px) {
+      .shell { grid-template-columns: 190px minmax(0, 1fr); }
+      .content { padding-inline: 20px; }
+      .topbar { padding-inline: 20px; }
+      .dashboard-grid { grid-template-columns: minmax(0, 1fr) minmax(300px, .88fr); }
+      .stage-meta { gap: 7px; }
+    }
+    @media (max-width: 800px) {
+      .shell { display: block; }
+      .sidebar { display: none; }
+      .topbar { height: 52px; padding-inline: 15px; }
+      .content { padding: 21px 15px 34px; }
+      .dashboard-grid { grid-template-columns: 1fr; }
+      .column.right { grid-row: 1; }
+      .chat-panel { min-height: 410px; }
+      .chat-log { max-height: 360px; }
+    }
+    @media (max-width: 560px) {
+      .intro { align-items: flex-start; flex-direction: column; }
+      .intro-actions { width: 100%; }
+      .intro-actions .button { flex: 1; }
+      .stats { grid-template-columns: 1fr 1fr; gap: 8px; }
+      .stat { min-height: 66px; padding: 10px; gap: 8px; }
+      .stat-icon { width: 28px; height: 28px; }
+      .stat-copy strong { font-size: 14px; }
+      .panel-head { padding-inline: 12px; }
+      .panel-body { padding-inline: 12px; }
+      .stage-meta { grid-column: 2 / -1; justify-content: flex-start; margin-top: -2px; text-align: left; }
+      .route-stage { grid-template-columns: 27px minmax(0, 1fr); }
+      .chat-form { grid-template-columns: 1fr; }
+      .send-button { justify-self: end; }
+      .footer { align-items: flex-start; flex-direction: column; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Main navigation">
+      <a class="brand" href="#overview"><span class="brand-mark">P</span><span>Pool</span></a>
+      <div class="nav-label">Local workspace</div>
+      <nav class="nav">
+        <a href="#overview" aria-current="page"><span class="nav-icon">⌂</span>Overview</a>
+        <a href="#route"><span class="nav-icon">⤳</span>Inference route</a>
+        <a href="#chat"><span class="nav-icon">▢</span>Chat test</a>
+        <a href="#connection"><span class="nav-icon">⌘</span>API connection</a>
+      </nav>
+      <div class="sidebar-spacer"></div>
+      <div class="scope-card">
+        <div class="scope-line"><i class="dot" id="sidebarDot"></i><span id="sidebarState">Connecting to gateway</span></div>
+        <p>Local proof pool. Prompts go to this machine’s gateway and workers.</p>
+      </div>
+      <div class="node-card">
+        <span class="node-avatar">L</span>
+        <span><strong>Local node</strong><small id="backendLabel">CPU · loopback TCP</small></span>
+      </div>
+    </aside>
+    <main class="main" id="overview">
+      <header class="topbar">
+        <div class="breadcrumb">Workspace <span aria-hidden="true">/</span> <b>Local pool</b></div>
+        <div class="top-actions">
+          <span class="connection-pill" id="connectionPill"><i class="dot" id="connectionDot"></i><span id="connectionText">Connecting</span></span>
+          <button class="button" id="refreshButton" type="button" title="Refresh worker status">↻ <span>Refresh</span></button>
+        </div>
+      </header>
+      <div class="content">
+        <section class="intro">
+          <div>
+            <div class="eyebrow">Local proof · no catalog connection</div>
+            <h1>Your inference pool</h1>
+            <p>See the model route running on this machine, inspect each worker process, and send a prompt through the local
+              OpenAI-compatible gateway.</p>
+          </div>
+          <div class="intro-actions">
+            <button class="button" id="copyModel" type="button">Copy model ID</button>
+            <a class="button primary" href="#chat">Try a prompt <span aria-hidden="true">↘</span></a>
+          </div>
+        </section>
+        <section class="stats" aria-label="Pool summary">
+          <article class="stat">
+            <span class="stat-icon">◈</span><div class="stat-copy"><strong id="workerCount">—</strong><span>worker processes online</span></div>
+          </article>
+          <article class="stat">
+            <span class="stat-icon">▤</span><div class="stat-copy"><strong id="coverageValue">—</strong><span>transformer blocks covered</span></div>
+          </article>
+          <article class="stat">
+            <span class="stat-icon">▥</span><div class="stat-copy"><strong id="memoryValue">—</strong><span>aggregate worker PSS</span></div>
+          </article>
+          <article class="stat">
+            <span class="stat-icon">◷</span><div class="stat-copy"><strong id="requestState">—</strong><span>gateway activity</span></div>
+          </article>
+        </section>
+        <div class="dashboard-grid">
+          <div class="column left">
+            <section class="panel" aria-labelledby="modelHeading">
+              <div class="panel-head">
+                <div><h2 id="modelHeading">Selected model</h2><p>Loaded from the pinned local artifact and manifest.</p></div>
+                <span class="model-state"><i class="dot"></i>Verified at startup</span>
+              </div>
+              <div class="panel-body">
+                <div class="model-hero">
+                  <span class="model-mark">S</span>
+                  <div class="model-copy">
+                    <h3 id="modelName">SmolLM2 135M Instruct</h3><p id="modelId">Waiting for gateway model metadata</p>
+                  </div>
+                </div>
+                <div class="model-details">
+                  <div><span class="detail-label">Backend</span><strong class="detail-value" id="modelBackend">CPU</strong></div>
+                  <div><span class="detail-label">Transformer blocks</span><strong class="detail-value" id="modelBlocks">—</strong></div>
+                  <div><span class="detail-label">Context limit</span><strong class="detail-value" id="modelContext">—</strong></div>
+                </div>
+              </div>
+            </section>
+            <section class="panel" id="route" aria-labelledby="routeHeading">
+              <div class="panel-head">
+                <div><h2 id="routeHeading">Live inference route</h2>
+                  <p>Each token crosses every stage in order. Hidden states travel between workers.</p>
+                </div>
+                <span class="badge" id="routeBadge">Waiting</span>
+              </div>
+              <div class="panel-body">
+                <div class="route-summary">
+                  <div><strong>Local Pool gateway</strong><small>OpenAI API · tokenizer · sampler · request admission</small></div>
+                  <span class="badge" id="gatewayBadge">Ready</span>
+                </div>
+                <div class="route-flow-label"><span>Worker pipeline</span><span id="routeTransport">Loopback TCP</span></div>
+                <div class="route-list" id="routeList"><div class="route-empty">Loading worker ranges…</div></div>
+                <div class="route-foot">
+                  <span aria-hidden="true">ⓘ</span>
+                  <span><b>What this proves:</b> model blocks execute across separate worker processes on one host. It does not
+                    represent a public pool or a multi-machine network.</span>
+                </div>
+              </div>
+            </section>
+          </div>
+          <div class="column right">
+            <section class="panel chat-panel" id="chat" aria-labelledby="chatHeading">
+              <div class="panel-head">
+                <div><h2 id="chatHeading">Chat test</h2><p>Send a streamed request through the selected local route.</p></div>
+                <div class="chat-head-tools">
+                  <span class="badge" id="chatBadge">Idle</span>
+                  <button class="button" id="clearChat" type="button">Clear</button>
+                </div>
+              </div>
+              <div class="chat-log" id="chatLog" aria-live="polite" aria-relevant="additions text">
+                <div class="chat-empty" id="chatEmpty">
+                  <div><div class="empty-icon">✳</div><strong>Try the local inference path</strong>
+                    <div>Type a prompt below. The dashboard will stream the answer from the gateway.</div>
+                  </div>
+                </div>
+              </div>
+              <form class="chat-form" id="chatForm">
+                <div class="prompt-wrap">
+                  <textarea id="prompt" rows="2" placeholder="Ask something small…" aria-label="Prompt" required></textarea>
+                  <div class="chat-controls">
+                    <small>Greedy decoding · temperature 0</small>
+                    <label><span class="detail-label">Limit</span>
+                      <select class="token-select" id="tokenLimit" aria-label="Maximum generated tokens">
+                        <option value="16">16 tokens</option>
+                        <option value="32" selected>32 tokens</option>
+                        <option value="64">64 tokens</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+                <button class="button primary send-button" id="sendButton" type="submit"><span>Send</span><span aria-hidden="true">↑</span></button>
+              </form>
+            </section>
+            <section class="panel" id="connection" aria-labelledby="connectionHeading">
+              <div class="panel-head">
+                <div><h2 id="connectionHeading">Connect an app</h2><p>Use this local OpenAI-compatible endpoint in a client or harness.</p></div>
+              </div>
+              <div class="panel-body">
+                <div class="endpoint-row">
+                  <code id="endpointValue">http://127.0.0.1:8001/v1</code>
+                  <button id="copyEndpoint" type="button" aria-label="Copy API endpoint">⧉</button>
+                </div>
+                <div class="endpoint-model">Model ID: <code id="endpointModel">smollm2-135m-instruct-q8_0</code></div>
+              </div>
+            </section>
+            <div class="notice">
+              <span class="notice-icon">!</span>
+              <span><b>Local proof status:</b> the central catalog, public/private pool discovery, remote peers, and tool calls are
+                not connected yet. This page reports only the running local route.</span>
+            </div>
+          </div>
+        </div>
+        <footer class="footer">
+          <span>Pool local dashboard · status refreshes every 2.5 seconds</span>
+          <span id="lastUpdated">Waiting for status…</span>
+        </footer>
+      </div>
+    </main>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script>
+    const state = { status: null, conversation: [], busy: false };
+    const el = (id) => document.getElementById(id);
+    const log = el("chatLog");
+    const routeList = el("routeList");
+    let toastTimer;
+
+    function showToast(message) {
+      const toast = el("toast");
+      toast.textContent = message;
+      toast.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove("show"), 1800);
+    }
+
+    function formatBytes(value) {
+      if (!Number.isFinite(value) || value <= 0) return "—";
+      const units = ["B", "KB", "MB", "GB"];
+      let number = value;
+      let unit = 0;
+      while (number >= 1024 && unit < units.length - 1) {
+        number /= 1024;
+        unit += 1;
+      }
+      return `${number.toFixed(unit > 0 && number < 10 ? 1 : 0)} ${units[unit]}`;
+    }
+
+    function rangeText(worker) {
+      return `Blocks ${worker.start_block}–${worker.end_block - 1}`;
+    }
+
+    function renderStages(workers) {
+      routeList.replaceChildren();
+      if (!workers.length) {
+        const empty = document.createElement("div");
+        empty.className = "route-empty";
+        empty.textContent = "The gateway has no configured worker ranges.";
+        routeList.append(empty);
+        return;
+      }
+      workers.forEach((worker, index) => {
+        const card = document.createElement("article");
+        card.className = "route-stage";
+        const number = document.createElement("span");
+        number.className = "stage-index";
+        number.textContent = String(index + 1).padStart(2, "0");
+        const main = document.createElement("div");
+        main.className = "stage-main";
+        const title = document.createElement("div");
+        title.className = "stage-title";
+        const name = document.createElement("strong");
+        name.textContent = `Worker ${worker.id}`;
+        const range = document.createElement("small");
+        range.textContent = rangeText(worker);
+        title.append(name, range);
+        const sub = document.createElement("div");
+        sub.className = "stage-sub";
+        const description = workers.length === 1 ? "Runs the full model from token IDs to logits" : index === 0 ?
+          `Receives ${worker.input_kind}; sends hidden state` : index === workers.length - 1 ?
+            `Receives hidden state; returns ${worker.output_kind}` : "Receives hidden state; sends hidden state";
+        sub.textContent = description;
+        main.append(title, sub);
+        const meta = document.createElement("div");
+        meta.className = "stage-meta";
+        const memory = document.createElement("span");
+        memory.innerHTML = `PSS <b>${formatBytes(worker.memory?.pss_bytes)}</b>`;
+        const activity = document.createElement("span");
+        activity.className = "stage-activity";
+        const event = worker.last_event;
+        activity.textContent = event ? `${event.operation} ${event.step} · ${event.elapsed_ms} ms` : "Waiting";
+        const badge = document.createElement("span");
+        badge.className = `badge ${worker.status === "offline" ? "offline" : worker.status === "busy" ? "busy" : ""}`;
+        badge.textContent = worker.status === "busy" ? "Active" : worker.status === "offline" ? "Offline" : "Online";
+        meta.append(memory, activity, badge);
+        card.append(number, main, meta);
+        routeList.append(card);
+      });
+    }
+
+    function renderStatus(data) {
+      state.status = data;
+      const online = data.workers.filter((worker) => worker.status !== "offline").length;
+      const complete = data.workers.length > 0 && data.workers[0].start_block === 0 &&
+        data.workers.every((worker, index) => index === 0 || data.workers[index - 1].end_block === worker.start_block);
+      const lastBlock = data.workers.length ? data.workers[data.workers.length - 1].end_block : 0;
+      const pss = data.workers.reduce((total, worker) => total + (worker.memory?.pss_bytes || 0), 0);
+      const onlineState = online === data.workers.length && online > 0;
+      el("workerCount").textContent = `${online} / ${data.worker_count}`;
+      el("coverageValue").textContent = `${complete ? lastBlock : 0} / ${data.block_count}`;
+      el("memoryValue").textContent = formatBytes(pss);
+      el("requestState").textContent = data.active_requests ? "Active" : "Idle";
+      el("modelId").textContent = data.model;
+      el("endpointModel").textContent = data.model;
+      el("modelBackend").textContent = data.backend;
+      el("modelBlocks").textContent = `${data.block_count} blocks`;
+      el("modelContext").textContent = `${Number(data.max_context).toLocaleString()} tokens`;
+      el("routeTransport").textContent = data.transport;
+      el("backendLabel").textContent = `${data.backend} · ${data.transport}`;
+      el("routeBadge").textContent = data.status === "degraded" ? "Route degraded" : data.status === "busy" ? "Inference active" : "Route ready";
+      el("routeBadge").className = `badge ${data.status === "degraded" ? "offline" : data.status === "busy" ? "busy" : ""}`;
+      el("gatewayBadge").textContent = data.active_requests ? "Processing" : "Ready";
+      el("gatewayBadge").className = `badge ${data.active_requests ? "busy" : ""}`;
+      el("chatBadge").textContent = state.busy ? "Generating" : "Ready";
+      el("chatBadge").className = `badge ${state.busy ? "busy" : ""}`;
+      el("connectionText").textContent = onlineState ? "Route online" : "Route degraded";
+      el("connectionPill").classList.toggle("offline", !onlineState);
+      el("connectionDot").classList.toggle("offline", !onlineState);
+      el("sidebarDot").classList.toggle("offline", !onlineState);
+      el("sidebarState").textContent = onlineState ? "Local route ready" : "Route degraded";
+      renderStages(data.workers);
+      el("lastUpdated").textContent = `Updated ${new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"})}`;
+    }
+
+    async function refreshStatus() {
+      try {
+        const response = await fetch("/api/status", { cache: "no-store" });
+        if (!response.ok) throw new Error(`Gateway status returned ${response.status}`);
+        renderStatus(await response.json());
+      } catch (error) {
+        el("connectionText").textContent = "Gateway unavailable";
+        el("connectionPill").classList.add("offline");
+        el("connectionDot").classList.add("offline");
+        el("sidebarDot").classList.add("offline");
+        el("sidebarState").textContent = "Start the local gateway";
+        el("workerCount").textContent = "—";
+        el("coverageValue").textContent = "—";
+        el("memoryValue").textContent = "—";
+        el("requestState").textContent = "Unavailable";
+        el("routeBadge").textContent = "Not connected";
+        el("routeBadge").className = "badge offline";
+        el("routeList").innerHTML = "<div class=\"route-empty\">Start <code>python3 -u -m pool.gateway</code> to inspect the local workers.</div>";
+        el("lastUpdated").textContent = error.message;
+      }
+    }
+
+    function addMessage(role, text, meta = "") {
+      el("chatEmpty")?.remove();
+      const row = document.createElement("div");
+      row.className = `message ${role}`;
+      const avatar = document.createElement("span");
+      avatar.className = "message-avatar";
+      avatar.textContent = role === "user" ? "You" : "P";
+      const body = document.createElement("div");
+      const content = document.createElement("div");
+      content.className = "message-content";
+      content.textContent = text;
+      body.append(content);
+      if (meta) {
+        const detail = document.createElement("div");
+        detail.className = "message-meta";
+        detail.textContent = meta;
+        body.append(detail);
+      }
+      row.append(avatar, body);
+      log.append(row);
+      log.scrollTop = log.scrollHeight;
+      return { content, detail: body.querySelector(".message-meta") };
+    }
+
+    async function streamChat(messages, maxTokens, output) {
+      const key = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+      const response = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({ model: state.status.model, messages, max_tokens: maxTokens, stream: true, stream_options: { include_usage: true } })
+      });
+      if (!response.ok) {
+        const value = await response.json().catch(() => ({}));
+        throw new Error(value.error?.message || `Request failed with HTTP ${response.status}`);
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let completionTokens = null;
+      const started = performance.now();
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+          const packet = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const data = packet.split(/\r?\n/).filter((line) => line.startsWith("data: ")).map((line) => line.slice(6)).join("\n");
+          if (!data || data === "[DONE]") continue;
+          const event = JSON.parse(data);
+          if (event.error) throw new Error(event.error.message || "Generation failed");
+          const delta = event.choices?.[0]?.delta?.content;
+          if (delta) {
+            output.content.textContent += delta;
+            log.scrollTop = log.scrollHeight;
+          }
+          if (event.usage) completionTokens = event.usage.completion_tokens;
+        }
+        if (done) break;
+      }
+      const elapsed = Math.max((performance.now() - started) / 1000, .001);
+      const tps = completionTokens ? `${(completionTokens / elapsed).toFixed(1)} tok/s` : `${elapsed.toFixed(1)} s`;
+      if (output.detail) output.detail.textContent = `${completionTokens ?? "Streamed"} tokens · ${tps}`;
+      return output.content.textContent;
+    }
+
+    el("chatForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const input = el("prompt");
+      const text = input.value.trim();
+      if (!text || state.busy || !state.status) return;
+      input.value = "";
+      state.busy = true;
+      el("sendButton").disabled = true;
+      el("clearChat").disabled = true;
+      el("sendButton").firstElementChild.textContent = "Sending";
+      el("chatBadge").textContent = "Generating";
+      el("chatBadge").className = "badge busy";
+      addMessage("user", text);
+      state.conversation.push({ role: "user", content: text });
+      const output = addMessage("assistant", "", "Connecting to workers…");
+      const started = performance.now();
+      try {
+        const answer = await streamChat(state.conversation, Number(el("tokenLimit").value), output);
+        state.conversation.push({ role: "assistant", content: answer });
+      } catch (error) {
+        output.content.textContent = `Request failed: ${error.message}`;
+        state.conversation.pop();
+        if (output.detail) output.detail.textContent = "Check gateway and worker status";
+      } finally {
+        const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+        if (output.detail && output.detail.textContent === "Connecting to workers…") output.detail.textContent = `${elapsed} s`;
+        state.busy = false;
+        el("sendButton").disabled = false;
+        el("clearChat").disabled = false;
+        el("sendButton").firstElementChild.textContent = "Send";
+        el("chatBadge").textContent = "Ready";
+        el("chatBadge").className = "badge";
+        refreshStatus();
+      }
+    });
+
+    el("prompt").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        el("chatForm").requestSubmit();
+      }
+    });
+    el("clearChat").addEventListener("click", () => {
+      state.conversation = [];
+      log.replaceChildren();
+      const empty = document.createElement("div");
+      empty.className = "chat-empty";
+      empty.id = "chatEmpty";
+      empty.innerHTML = "<div><div class=\"empty-icon\">✳</div>" +
+        "<strong>Try the local inference path</strong>" +
+        "<div>Type a prompt below. The dashboard will stream the answer from the gateway.</div></div>";
+      log.append(empty);
+    });
+    el("refreshButton").addEventListener("click", refreshStatus);
+    el("copyEndpoint").addEventListener("click", async () => {
+      await navigator.clipboard.writeText(`${location.origin}/v1`);
+      showToast("API endpoint copied");
+    });
+    el("copyModel").addEventListener("click", async () => {
+      if (!state.status) return;
+      await navigator.clipboard.writeText(state.status.model);
+      showToast("Model ID copied");
+    });
+    refreshStatus();
+    setInterval(refreshStatus, 2500);
+  </script>
+</body>
+</html>

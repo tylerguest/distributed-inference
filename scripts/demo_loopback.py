@@ -13,12 +13,11 @@ from threading import Event, Thread
 from time import monotonic_ns, sleep
 from uuid import uuid4
 
-from pool.compare_ranges import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path
-from pool.stage_protocol import OpenSession, Payload, SessionRef, Step
-from scripts.check_model_manifest import check_manifest
+from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
+from pool.protocol import OpenSession, Payload, SessionRef, Step
 
 def verify_backpressure(worker, prompt: tuple[int, ...]) -> None:
-  from pool.loopback import MAX_PENDING_CONNECTIONS, LoopbackWorkerClient
+  from pool.worker import MAX_PENDING_CONNECTIONS, LoopbackWorkerClient
 
   ref = SessionRef(worker.spec.address, worker.health().worker_instance, uuid4().hex, uuid4().hex, 0)
   expires_ns = monotonic_ns() + 30_000_000_000
@@ -66,7 +65,7 @@ class ProcessMemorySampler:
     self._thread: Thread | None = None
 
   def _capture(self) -> None:
-    from pool.loopback import process_memory_usage
+    from pool.worker import process_memory_usage
     self.samples.append(tuple(process_memory_usage(pid) for pid in self.pids))
 
   def _sample(self) -> None:
@@ -96,8 +95,8 @@ class ProcessMemorySampler:
     return sum(value[field] for value in self.samples[index])
 
 def full_model_reference(gguf: Path, prompt: str, steps: int) -> None:
-  from pool.loopback import process_memory_usage
-  from pool.model_ranges import load_reference
+  from pool.worker import process_memory_usage
+  from pool.runtime import load_reference
   from tinygrad import Tensor, dtypes
   from tinygrad.llm.gguf import gguf_parse
   from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -118,7 +117,7 @@ def full_model_reference(gguf: Path, prompt: str, steps: int) -> None:
         f"peak RSS={memory['peak_rss_bytes']} bytes across {len(memory_samples.samples)} snapshots", flush=True)
 
 def stage4_reference(gguf: Path, manifest: dict, digest: str, prompt: str, steps: int) -> None:
-  from pool.coordinator import load_cpu_route
+  from pool.runtime import load_cpu_route
   from tinygrad.llm.gguf import gguf_parse
   from tinygrad.llm.tokenizer import SimpleTokenizer
 
@@ -159,8 +158,8 @@ def main() -> int:
     stage4_reference(args.gguf, manifest, digest, args.prompt, args.max_new_tokens)
     return 0
 
-  from pool.coordinator import InProcessCoordinator, cpu_specs
-  from pool.loopback import process_memory_usage, start_worker
+    from pool.runtime import InProcessCoordinator, cpu_specs
+    from pool.worker import process_memory_usage, start_worker
   from tinygrad.llm.gguf import gguf_parse
   from tinygrad.llm.tokenizer import SimpleTokenizer
 
@@ -168,7 +167,7 @@ def main() -> int:
   prompt = tuple(tokenizer.encode(args.prompt))
   device_summary = f"{args.gpu_workers} GPU + {args.shards - args.gpu_workers} CPU"
   print(f"Stage 5 | {device_summary} | prompt: {args.prompt!r}", flush=True)
-  command = [sys.executable, "-u", "-m", "pool.demo_loopback", str(args.gguf), "--manifest", str(args.manifest),
+  command = [sys.executable, "-u", "-m", "scripts.demo_loopback", str(args.gguf), "--manifest", str(args.manifest),
              "--prompt", args.prompt, "--max-new-tokens", str(args.max_new_tokens), "--stage4-reference"]
   baseline_result = subprocess.run(command, capture_output=True, text=True, check=True)
   baseline_line = next((line for line in baseline_result.stdout.splitlines() if line.startswith("STAGE4_RESULT:")), None)
@@ -288,7 +287,7 @@ def main() -> int:
       print(f"replacement worker PID={replacement.pid} | rerun tokens={recovered}", flush=True)
       print("PASS | failed route released the surviving session; replacement route matches stage 4", flush=True)
   print("workers stopped | PASS: loopback matches stage 4", flush=True)
-  cmd = [sys.executable, "-u", "-m", "pool.demo_loopback", str(args.gguf), "--manifest", str(args.manifest), "--prompt",
+  cmd = [sys.executable, "-u", "-m", "scripts.demo_loopback", str(args.gguf), "--manifest", str(args.manifest), "--prompt",
          args.prompt, "--max-new-tokens", str(args.max_new_tokens), "--full-model-reference"]
   subprocess.run(cmd, check=True)
   return 0

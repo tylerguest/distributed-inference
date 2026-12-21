@@ -8,7 +8,7 @@ from pathlib import Path
 from struct import pack, unpack_from
 from time import monotonic_ns
 
-from pool.stage_protocol import (
+from pool.protocol import (
   PROTOCOL_VERSION, FakeWorker, OpenSession, Payload, SessionRef, StageAddress, StageError, StageSpec, Step, StepResult, reserve_route,
 )
 

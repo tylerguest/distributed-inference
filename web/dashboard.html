@@ -26,6 +26,94 @@
       --shadow: 0 10px 30px rgba(28, 48, 42, .045);
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --ink: #e5efeb;
+      --muted: #9aaea7;
+      --faint: #778d85;
+      --line: #2a3c36;
+      --canvas: #101815;
+      --panel: #17221e;
+      --teal: #42b69d;
+      --teal-dark: #72d0b8;
+      --teal-soft: #203d34;
+      --blue: #87b9df;
+      --blue-soft: #213440;
+      --amber: #e4b46f;
+      --amber-soft: #3b3020;
+      --red: #e1847c;
+      --red-soft: #3d2827;
+      --shadow: 0 10px 30px rgba(0, 0, 0, .16);
+    }
+    :root[data-theme="dark"] .sidebar,
+    :root[data-theme="dark"] .button,
+    :root[data-theme="dark"] .chat-form,
+    :root[data-theme="dark"] .prompt-wrap textarea,
+    :root[data-theme="dark"] .token-select,
+    :root[data-theme="dark"] .endpoint-row button,
+    :root[data-theme="dark"] .route-stage,
+    :root[data-theme="dark"] .message-content {
+      background: var(--panel);
+    }
+    :root[data-theme="dark"] .topbar { background: rgba(23, 34, 30, .92); }
+    :root[data-theme="dark"] .button { color: var(--ink); background: #1d2a25; }
+    :root[data-theme="dark"] .button:hover { border-color: #49685b; background: #24352e; }
+    :root[data-theme="dark"] .button.primary { color: #10211b; background: var(--teal); }
+    :root[data-theme="dark"] .button.primary:hover { border-color: var(--teal-dark); background: var(--teal-dark); }
+    :root[data-theme="dark"] .brand-mark,
+    :root[data-theme="dark"] .toast { background: #245447; }
+    :root[data-theme="dark"] .stat:nth-child(4) .stat-icon { color: #c5b0e7; background: #342b45; }
+    :root[data-theme="dark"] .badge { color: #91d7b1; background: #1d382c; }
+    :root[data-theme="dark"] .nav-label,
+    :root[data-theme="dark"] .nav-icon,
+    :root[data-theme="dark"] .message-meta { color: var(--faint); }
+    :root[data-theme="dark"] .nav a,
+    :root[data-theme="dark"] .button,
+    :root[data-theme="dark"] .budget-row label,
+    :root[data-theme="dark"] .detail-value,
+    :root[data-theme="dark"] .stage-meta b,
+    :root[data-theme="dark"] .route-foot b,
+    :root[data-theme="dark"] .endpoint-row code,
+    :root[data-theme="dark"] .endpoint-model code,
+    :root[data-theme="dark"] .info-box strong,
+    :root[data-theme="dark"] .token-select,
+    :root[data-theme="dark"] .message-content { color: var(--ink); }
+    :root[data-theme="dark"] .nav a:hover,
+    :root[data-theme="dark"] .scope-card,
+    :root[data-theme="dark"] .route-summary,
+    :root[data-theme="dark"] .route-empty,
+    :root[data-theme="dark"] .info-box,
+    :root[data-theme="dark"] .endpoint-row,
+    :root[data-theme="dark"] .chat-log { background: #121c18; }
+    :root[data-theme="dark"] .scope-card,
+    :root[data-theme="dark"] .connection-pill,
+    :root[data-theme="dark"] .panel-head,
+    :root[data-theme="dark"] .model-details,
+    :root[data-theme="dark"] .route-foot,
+    :root[data-theme="dark"] .route-summary,
+    :root[data-theme="dark"] .route-stage,
+    :root[data-theme="dark"] .route-empty,
+    :root[data-theme="dark"] .info-box,
+    :root[data-theme="dark"] .endpoint-row,
+    :root[data-theme="dark"] .message-content,
+    :root[data-theme="dark"] .model-mark { border-color: var(--line); }
+    :root[data-theme="dark"] .connection-pill,
+    :root[data-theme="dark"] .model-state { color: #91d7b1; background: #1d382c; }
+    :root[data-theme="dark"] .connection-pill.offline { color: var(--red); background: var(--red-soft); }
+    :root[data-theme="dark"] .model-mark,
+    :root[data-theme="dark"] .node-avatar { color: #9dd8c1; background: #20372f; }
+    :root[data-theme="dark"] .budget-plan { color: #a8d0bd; background: #1c3028; }
+    :root[data-theme="dark"] .route-flow-label,
+    :root[data-theme="dark"] .stage-meta { color: var(--muted); }
+    :root[data-theme="dark"] .stage-hardware { color: #79c9ad; }
+    :root[data-theme="dark"] .route-stage::after { background: #38574a; }
+    :root[data-theme="dark"] .message.user .message-avatar { color: #b5c9dc; background: #263748; }
+    :root[data-theme="dark"] .message.user .message-content { border-color: #30483b; background: #20352b; }
+    :root[data-theme="dark"] .prompt-wrap textarea::placeholder { color: var(--faint); }
+    :root[data-theme="dark"] .notice { border-color: #4a3b24; color: #e0c18a; background: #2b251b; }
+    :root[data-theme="dark"] .notice b { color: #f0d29a; }
+    :root[data-theme="dark"] .dot { box-shadow: 0 0 0 3px #20392d; }
+    :root[data-theme="dark"] .dot.offline { box-shadow: 0 0 0 3px #3d2827; }
     * { box-sizing: border-box; }
     body { margin: 0; color: var(--ink); background: var(--canvas); font-size: 13px; }
     button, input, select, textarea { font: inherit; }
@@ -608,6 +696,9 @@
         <div class="breadcrumb">Workspace <span aria-hidden="true">/</span> <b>Local pool</b></div>
         <div class="top-actions">
           <span class="connection-pill" id="connectionPill"><i class="dot" id="connectionDot"></i><span id="connectionText">Connecting</span></span>
+          <button class="button" id="themeButton" type="button" aria-label="Switch to dark mode" title="Switch to dark mode">
+            <span id="themeIcon" aria-hidden="true">☾</span><span id="themeLabel">Dark</span>
+          </button>
           <button class="button" id="refreshButton" type="button" title="Refresh worker status">↻ <span>Refresh</span></button>
         </div>
       </header>
@@ -779,6 +870,20 @@
     const routeList = el("routeList");
     let toastTimer;
 
+    function setTheme(theme, save = true) {
+      const dark = theme === "dark";
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      el("themeIcon").textContent = dark ? "☀" : "☾";
+      el("themeLabel").textContent = dark ? "Light" : "Dark";
+      el("themeButton").setAttribute("aria-label", `Switch to ${dark ? "light" : "dark"} mode`);
+      el("themeButton").title = `Switch to ${dark ? "light" : "dark"} mode`;
+      if (save) localStorage.setItem("pool-dashboard-theme", dark ? "dark" : "light");
+    }
+
+    const initialTheme = localStorage.getItem("pool-dashboard-theme") ||
+      (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    setTheme(initialTheme, false);
+
     function showToast(message) {
       const toast = el("toast");
       toast.textContent = message;
@@ -926,7 +1031,7 @@
         const activity = document.createElement("span");
         activity.className = "stage-activity";
         const event = worker.last_event;
-        activity.textContent = event ? `${event.operation} ${event.step} · ${event.elapsed_ms} ms` : "Waiting";
+        activity.textContent = event ? `${event.scope === "route" ? "route" : "stage"} ${event.operation} ${event.step} · ${event.elapsed_ms} ms` : "Waiting";
         const badge = document.createElement("span");
         badge.className = `badge ${worker.status === "offline" ? "offline" : worker.status === "busy" ? "busy" : ""}`;
         badge.textContent = worker.status === "busy" ? "Active" : worker.status === "offline" ? "Offline" : "Online";
@@ -1132,6 +1237,9 @@
       log.append(empty);
     });
     el("refreshButton").addEventListener("click", refreshStatus);
+    el("themeButton").addEventListener("click", () => {
+      setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+    });
     el("vramBudget").addEventListener("input", () => {
       state.budgetDraft = Number(el("vramBudget").value);
       updateBudgetPreview();

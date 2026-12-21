@@ -2,15 +2,15 @@ import json
 import unittest
 from pathlib import Path
 
-from pool.compare_ranges import add_tinygrad_path
+from pool.model import add_tinygrad_path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "manifests" / "smollm2-135m-instruct-q8_0.json"
 manifest = json.loads(MANIFEST_PATH.read_text())
 add_tinygrad_path(manifest["tinygrad_commit"])
 
-from pool.coordinator import InProcessCoordinator, cpu_specs  # noqa: E402
-from pool.stage_protocol import FakeWorker, StageAddress, StageSpec  # noqa: E402
+from pool.runtime import InProcessCoordinator, cpu_specs  # noqa: E402
+from pool.protocol import FakeWorker, StageAddress, StageSpec  # noqa: E402
 
 class TestCoordinator(unittest.TestCase):
   def setUp(self):
@@ -64,6 +64,12 @@ class TestCoordinator(unittest.TestCase):
     manifest = json.loads(MANIFEST_PATH.read_text())
     with self.assertRaisesRegex(ValueError, "cover every model block"):
       cpu_specs(manifest, "digest", boundaries=(0, 10, 20, 29))
+
+  def test_invalid_shard_counts_are_rejected(self):
+    manifest = json.loads(MANIFEST_PATH.read_text())
+    for shard_count in (0, 31, 2.0, True):
+      with self.subTest(shard_count=shard_count), self.assertRaisesRegex(ValueError, "shard count"):
+        cpu_specs(manifest, "digest", shard_count=shard_count)
 
 if __name__ == "__main__":
   unittest.main()

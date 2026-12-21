@@ -1,3 +1,3 @@
-repository=https://github.com/tinygrad/tinygrad
-branch=pool/smollm-tokenizer
+repository=https://github.com/tylerguest/tinygrad
+branch=pool-smollm-tokenizer
 commit=df612c65cf4d501e8aecb664144c0277926bb266

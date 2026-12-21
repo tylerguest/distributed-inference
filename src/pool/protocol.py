@@ -26,6 +26,17 @@ class StageAddress:
   range_id: str
 
 @dataclass(frozen=True)
+class NodeEndpoint:
+  host: str
+  port: int
+  node_id: str
+
+  def __post_init__(self) -> None:
+    if (not isinstance(self.host, str) or not self.host or type(self.port) is not int or not 0 < self.port < 65536 or
+        not isinstance(self.node_id, str) or not self.node_id):
+      raise ValueError("a node endpoint needs a host, valid port, and node ID")
+
+@dataclass(frozen=True)
 class StageSpec:
   address: StageAddress
   start_block: int
@@ -66,6 +77,14 @@ class Step:
   position: int
   operation: Literal["prefill", "decode"]
   payload: Payload
+  deadline_ns: int
+
+@dataclass(frozen=True)
+class StepCall:
+  ref: SessionRef
+  index: int
+  position: int
+  operation: Literal["prefill", "decode"]
   deadline_ns: int
 
 @dataclass(frozen=True)

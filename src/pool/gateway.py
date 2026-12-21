@@ -7,21 +7,91 @@ from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from math import prod
 import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import sys
 from threading import BoundedSemaphore, Lock
 import time
 from typing import Any, Iterator
 from uuid import uuid4
 
-from pool.compare_ranges import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path
-from pool.loopback import nvidia_memory_usage
-from pool.resource_budget import GPU_SAFETY_RESERVE_BYTES, MIB, available_gpu_budget, gpu_plan
-from pool.stage_protocol import StageError
-from scripts.check_model_manifest import check_manifest
+from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
+from pool.protocol import NodeEndpoint, StageError
+from pool.worker import nvidia_memory_usage
+
+GPU_SAFETY_RESERVE_BYTES = 512 * 1024 ** 2
+GPU_RUNTIME_OVERHEAD_BYTES = 128 * 1024 ** 2
+MIB = 1024 ** 2
+
+@dataclass(frozen=True)
+class GPUPlan:
+  budget_bytes: int
+  estimated_bytes: int
+  gpu_blocks: int
+  block_count: int
+  base_bytes: int
+  per_block_bytes: int
+
+def gpu_plan(manifest: dict, budget_bytes: int) -> GPUPlan:
+  if type(budget_bytes) is not int or budget_bytes < 0:
+    raise ValueError("GPU contribution budget must be a nonnegative integer")
+  architecture = manifest["architecture"]
+  block_count = architecture["block_count"]
+  block_weight_bytes = sum(prod(tensor["shape"]) * 2 for tensor in manifest["block_tensors"].values())
+  embedding = manifest["global_tensors"]["token_embd.weight"]
+  embedding_bytes = prod(embedding["shape"]) * 2
+  kv_bytes_per_block = 2 * architecture["kv_heads"] * architecture["head_dim"] * 2 * manifest["proof"]["max_context"]
+  base_bytes = GPU_RUNTIME_OVERHEAD_BYTES + embedding_bytes
+  per_block_bytes = block_weight_bytes + kv_bytes_per_block
+  gpu_blocks = min(block_count, max(0, (budget_bytes - base_bytes) // per_block_bytes))
+  estimated_bytes = 0 if gpu_blocks == 0 else base_bytes + gpu_blocks * per_block_bytes
+  return GPUPlan(budget_bytes, estimated_bytes, gpu_blocks, block_count, base_bytes, per_block_bytes)
+
+def available_gpu_budget(gpus: list[dict[str, str | int]], worker_vram_bytes: int) -> int:
+  if not gpus:
+    return 0
+  free_bytes = max(0, int(gpus[0]["free_bytes"])) + max(0, worker_vram_bytes)
+  return max(0, free_bytes - GPU_SAFETY_RESERVE_BYTES)
+
+def _node_tls_context(ca: Path | None, cert: Path | None, key: Path | None) -> ssl.SSLContext | None:
+  values = (ca, cert, key)
+  if not any(values):
+    return None
+  if not all(values):
+    raise ValueError("node TLS requires --tls-ca, --tls-cert, and --tls-key together")
+  context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca))
+  context.load_cert_chain(str(cert), str(key))
+  return context
+
+def _node_route(path: Path, manifest: dict, digest: str, NodeClient: Any, tls_context: ssl.SSLContext | None) -> Any:
+  from pool.runtime import InProcessCoordinator, cpu_specs
+
+  config = json.loads(path.read_text())
+  if not isinstance(config, dict) or config.get("manifest_digest") not in (None, digest):
+    raise ValueError("node route must match the verified manifest digest")
+  nodes = config.get("nodes")
+  specs = cpu_specs(manifest, digest, 2)
+  if not isinstance(nodes, list) or len(nodes) != len(specs):
+    raise ValueError("node route must list exactly two contiguous model ranges")
+  by_range = {}
+  for node in nodes:
+    if not isinstance(node, dict) or not isinstance(node.get("range_id"), str):
+      raise ValueError("every node route entry needs a range_id")
+    if node["range_id"] in by_range:
+      raise ValueError(f"node route repeats range '{node['range_id']}'")
+    by_range[node["range_id"]] = node
+  workers = []
+  for spec in specs:
+    node = by_range.get(spec.address.range_id)
+    if node is None:
+      raise ValueError(f"node route is missing range '{spec.address.range_id}'")
+    endpoint = NodeEndpoint(node.get("host", ""), node.get("port", 0), node.get("node_id", ""))
+    workers.append(NodeClient(spec, endpoint, tls_context=tls_context))
+  return InProcessCoordinator(tuple(workers))
 
 @dataclass(frozen=True)
 class PreparedChat:
@@ -30,11 +100,114 @@ class PreparedChat:
   model: str
   stream: bool
   include_usage: bool
+  tools: tuple[dict[str, Any], ...]
+  tool_choice: str | None
+  parallel_tool_calls: bool
 
 class GatewayError(Exception):
   def __init__(self, message: str, status: int = 400, code: str = "invalid_request", param: str | None = None):
     super().__init__(message)
     self.status, self.code, self.param = status, code, param
+
+class ToolCallRouter:
+  start_tag = "<tool_call>"
+  end_tag = "</tool_call>"
+
+  def __init__(self, tools: tuple[dict[str, Any], ...], tool_choice: str | None, parallel: bool):
+    self.buffer = ""
+    self.in_call = False
+    self.tools = {tool["function"]["name"] for tool in tools}
+    self.tool_choice = tool_choice
+    self.max_calls = None if parallel else 1
+    self.calls: list[dict[str, Any]] = []
+
+  def _parse_call(self, raw: str) -> dict[str, Any] | None:
+    try:
+      value = json.loads(raw.strip())
+    except json.JSONDecodeError:
+      return None
+    if not isinstance(value, dict) or not isinstance(value.get("name"), str):
+      return None
+    name = value["name"]
+    allowed = self.tool_choice if self.tool_choice not in (None, "auto", "required", "none") else None
+    if name not in self.tools or (allowed is not None and name != allowed):
+      return None
+    arguments = value.get("arguments", value.get("parameters", value.get("args", {})))
+    if isinstance(arguments, str):
+      try:
+        arguments = json.loads(arguments)
+      except json.JSONDecodeError:
+        return None
+    if not isinstance(arguments, dict):
+      return None
+    return {"index": len(self.calls), "id": f"call_{uuid4().hex[:24]}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))}}
+
+  def feed(self, text: str, final: bool = False) -> list[tuple[str, Any]]:
+    if not self.tools or self.tool_choice == "none":
+      return [("content", text)] if text else []
+    self.buffer += text
+    events: list[tuple[str, Any]] = []
+    while self.buffer:
+      if self.max_calls is not None and len(self.calls) >= self.max_calls:
+        events.append(("content", self.buffer))
+        self.buffer = ""
+        break
+      if self.in_call:
+        end = self.buffer.find(self.end_tag)
+        if end < 0:
+          if final:
+            events.append(("content", self.start_tag + self.buffer))
+            self.buffer = ""
+            self.in_call = False
+          break
+        while end >= 0:
+          raw = self.buffer[:end]
+          try:
+            json.loads(raw.strip())
+          except json.JSONDecodeError:
+            next_end = self.buffer.find(self.end_tag, end + len(self.end_tag))
+            if next_end >= 0:
+              end = next_end
+              continue
+            if not final:
+              end = -1
+              break
+            self.buffer = self.buffer[end + len(self.end_tag):]
+            events.append(("content", self.start_tag + raw + self.end_tag))
+            self.in_call = False
+            break
+          self.buffer = self.buffer[end + len(self.end_tag):]
+          call = self._parse_call(raw)
+          if call is None:
+            events.append(("content", self.start_tag + raw + self.end_tag))
+          else:
+            self.calls.append(call)
+            events.append(("tool_call", call))
+          self.in_call = False
+          break
+        if end < 0:
+          break
+        continue
+      start = self.buffer.find(self.start_tag)
+      if start >= 0:
+        if start:
+          events.append(("content", self.buffer[:start]))
+        self.buffer = self.buffer[start + len(self.start_tag):]
+        self.in_call = True
+        continue
+      if final:
+        events.append(("content", self.buffer))
+        self.buffer = ""
+        break
+      overlap = max((size for size in range(1, min(len(self.buffer), len(self.start_tag)) + 1)
+                     if self.start_tag.startswith(self.buffer[-size:])), default=0)
+      content = self.buffer[:-overlap] if overlap else self.buffer
+      self.buffer = self.buffer[-overlap:] if overlap else ""
+      if content:
+        events.append(("content", content))
+      break
+    return events
 
 @dataclass
 class IdempotencyRecord:
@@ -66,13 +239,13 @@ class PoolGateway:
     self._active_requests = 0
     self._last_stage_events: dict[str, dict[str, Any]] = {}
 
-  def _messages(self, value: Any) -> list[dict[str, str]]:
+  def _messages(self, value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list) or not value:
       raise GatewayError("messages must be a nonempty array", param="messages")
     messages = []
     for index, item in enumerate(value):
-      if not isinstance(item, dict) or item.get("role") not in ("system", "user", "assistant"):
-        raise GatewayError(f"messages[{index}] must use system, user, or assistant role", param="messages")
+      if not isinstance(item, dict) or item.get("role") not in ("system", "user", "assistant", "tool"):
+        raise GatewayError(f"messages[{index}] must use system, user, assistant, or tool role", param="messages")
       content = item.get("content", "")
       if content is None:
         content = ""
@@ -82,10 +255,85 @@ class PoolGateway:
         content = "".join(part["text"] for part in content)
       if not isinstance(content, str):
         raise GatewayError(f"messages[{index}].content must be text", param="messages")
-      if "tool_calls" in item or item.get("tool_call_id") is not None:
-        raise GatewayError("tool messages are not supported yet", param="messages")
-      messages.append({"role": item["role"], "content": content})
+      message: dict[str, Any] = {"role": item["role"], "content": content}
+      if item["role"] == "tool":
+        call_id = item.get("tool_call_id")
+        if not isinstance(call_id, str) or not call_id:
+          raise GatewayError(f"messages[{index}].tool_call_id must be a nonempty string", param="messages")
+        message["tool_call_id"] = call_id
+        name = item.get("name")
+        if name is not None and (not isinstance(name, str) or not name):
+          raise GatewayError(f"messages[{index}].name must be a nonempty string", param="messages")
+        if name is not None:
+          message["name"] = name
+      elif item.get("tool_call_id") is not None:
+        raise GatewayError(f"messages[{index}].tool_call_id is only valid for tool messages", param="messages")
+      if "tool_calls" in item:
+        if item["role"] != "assistant" or not isinstance(item["tool_calls"], list):
+          raise GatewayError(f"messages[{index}].tool_calls must be an assistant array", param="messages")
+        calls = []
+        for call_index, call in enumerate(item["tool_calls"]):
+          function = call.get("function") if isinstance(call, dict) else None
+          if (not isinstance(call, dict) or not isinstance(call.get("id"), str) or call.get("type") != "function" or
+              not isinstance(function, dict) or not isinstance(function.get("name"), str)):
+            raise GatewayError(f"messages[{index}].tool_calls[{call_index}] is invalid", param="messages")
+          arguments = function.get("arguments", "{}")
+          if isinstance(arguments, str):
+            try:
+              arguments = json.loads(arguments)
+            except json.JSONDecodeError as error:
+              raise GatewayError(f"messages[{index}].tool_calls[{call_index}].arguments must be valid JSON",
+                                 param="messages") from error
+          if not isinstance(arguments, dict):
+            raise GatewayError(f"messages[{index}].tool_calls[{call_index}].arguments must be an object", param="messages")
+          normalized_call = dict(call)
+          normalized_call["function"] = {**function, "arguments": arguments}
+          calls.append(normalized_call)
+        message["tool_calls"] = calls
+      messages.append(message)
     return messages
+
+  @staticmethod
+  def _tools(value: Any) -> tuple[dict[str, Any], ...]:
+    if value is None:
+      return ()
+    if not isinstance(value, list) or len(value) > 128:
+      raise GatewayError("tools must be an array with at most 128 function definitions", param="tools")
+    tools, names = [], set()
+    for index, tool in enumerate(value):
+      function = tool.get("function") if isinstance(tool, dict) else None
+      if not isinstance(tool, dict) or tool.get("type") != "function" or not isinstance(function, dict):
+        raise GatewayError(f"tools[{index}] must be a function definition", param="tools")
+      name = function.get("name")
+      if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise GatewayError(f"tools[{index}].function.name is invalid", param="tools")
+      if name in names:
+        raise GatewayError(f"tool function '{name}' is defined more than once", param="tools")
+      parameters = function.get("parameters", {"type": "object", "properties": {}})
+      if not isinstance(parameters, dict):
+        raise GatewayError(f"tools[{index}].function.parameters must be a JSON Schema object", param="tools")
+      if "description" in function and not isinstance(function["description"], str):
+        raise GatewayError(f"tools[{index}].function.description must be a string", param="tools")
+      if "strict" in function and type(function["strict"]) is not bool:
+        raise GatewayError(f"tools[{index}].function.strict must be a boolean", param="tools")
+      names.add(name)
+      tools.append(tool)
+    return tuple(tools)
+
+  @staticmethod
+  def _tool_choice(value: Any, tools: tuple[dict[str, Any], ...]) -> str | None:
+    names = {tool["function"]["name"] for tool in tools}
+    if value is None:
+      value = "auto" if tools else "none"
+    if isinstance(value, str) and value in ("none", "auto", "required"):
+      if value != "none" and not tools:
+        raise GatewayError("tool_choice requires at least one tool", param="tool_choice")
+      return value
+    function = value.get("function") if isinstance(value, dict) else None
+    name = function.get("name") if isinstance(function, dict) else None
+    if not isinstance(value, dict) or value.get("type") != "function" or not isinstance(name, str) or name not in names:
+      raise GatewayError("tool_choice must be none, auto, required, or a declared function", param="tool_choice")
+    return name
 
   def prepare(self, body: Any) -> PreparedChat:
     if not isinstance(body, dict):
@@ -93,8 +341,8 @@ class PoolGateway:
     model = body.get("model")
     if model != self.model_id:
       raise GatewayError(f"model '{model}' is unavailable", status=404, code="model_not_found", param="model")
-    unsupported = ("tools", "tool_choice", "stop", "response_format", "logit_bias", "presence_penalty", "frequency_penalty",
-                   "seed", "logprobs", "top_logprobs", "parallel_tool_calls")
+    unsupported = ("stop", "response_format", "logit_bias", "presence_penalty", "frequency_penalty", "seed", "logprobs",
+                   "top_logprobs")
     for key in unsupported:
       if key in body:
         raise GatewayError(f"'{key}' is not supported by this Pool gateway", code="unsupported_parameter", param=key)
@@ -117,15 +365,23 @@ class PoolGateway:
     include_usage = stream_options.get("include_usage", False)
     if type(include_usage) is not bool:
       raise GatewayError("stream_options.include_usage must be a boolean", param="stream_options")
+    tools = self._tools(body.get("tools"))
+    tool_choice = self._tool_choice(body.get("tool_choice"), tools)
+    parallel_tool_calls = body.get("parallel_tool_calls", True)
+    if type(parallel_tool_calls) is not bool:
+      raise GatewayError("parallel_tool_calls must be a boolean", param="parallel_tool_calls")
     messages = self._messages(body.get("messages"))
     try:
-      rendered = self.template.render(messages=messages, tools=None, add_generation_prompt=True, preserve_thinking=True)
+      rendered = self.template.render(messages=messages, tools=list(tools) if tools else None,
+                                      tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls,
+                                      add_generation_prompt=True, preserve_thinking=True)
       prompt_ids = tuple(self.tokenizer.encode(rendered))
     except Exception as error:
       raise GatewayError(f"could not render or tokenize messages: {error}", code="invalid_messages", param="messages") from error
     if not prompt_ids or len(prompt_ids) + max_tokens - 1 > self.route.max_context:
       raise GatewayError("prompt and completion exceed the model context limit", code="context_length_exceeded", param="messages")
-    return PreparedChat(prompt_ids, max_tokens, model, body.get("stream", False), include_usage)
+    return PreparedChat(prompt_ids, max_tokens, model, body.get("stream", False), include_usage, tools, tool_choice,
+                        parallel_tool_calls)
 
   def generate(self, request: PreparedChat, request_id: str) -> Iterator[int]:
     for token in self.route.generate(request.prompt_ids, request.max_tokens, stop_token_id=self.tokenizer.eos_id, request_id=request_id,
@@ -137,7 +393,8 @@ class PoolGateway:
   def record_stage_event(self, event: Any) -> None:
     with self._status_lock:
       self._last_stage_events[event.range_id] = {"operation": event.operation, "step": event.step, "position": event.position,
-        "next_position": event.next_position, "output_shape": event.output_shape, "elapsed_ms": round(event.elapsed_ms, 2)}
+        "next_position": event.next_position, "output_shape": event.output_shape,
+        "elapsed_ms": round(event.elapsed_ms, 2), "scope": event.scope}
 
   def admit_request(self) -> bool:
     if not self._route_lock.acquire(blocking=False):
@@ -205,62 +462,71 @@ class PoolGateway:
 
   def status(self) -> dict[str, Any]:
     with self._route_lock:
-      with self._status_lock:
-        active_requests, last_events = self._active_requests, self._last_stage_events.copy()
-      route = self.route
-      gpu_processes, gpus = nvidia_memory_usage()
-      workers = []
-      devices = set()
-      worker_gpu_vram = 0
-      pool_gpu_vram_samples: list[int | None] = []
-      pool_gpu_capacities: dict[str, int] = {}
-      for worker in route.workers:
-        spec = worker.spec
-        device = getattr(worker, "device", "CPU")
-        devices.add(device)
-        process = getattr(worker, "_process", None)
+      route, gpu_budget_bytes, route_builder, manifest = self.route, self.gpu_budget_bytes, self.route_builder, self.manifest
+    with self._status_lock:
+      active_requests, last_events = self._active_requests, self._last_stage_events.copy()
+    gpu_processes, gpus = nvidia_memory_usage()
+    workers = []
+    devices = set()
+    worker_gpu_vram = 0
+    pool_gpu_vram_samples: list[int | None] = []
+    pool_gpu_capacities: dict[str, int] = {}
+    for worker in route.workers:
+      spec = worker.spec
+      process = getattr(worker, "_process", None)
+      try:
+        loaded = process.is_alive() if process is not None else worker.health().loaded
+      except (ConnectionError, KeyError, OSError, StageError, TimeoutError, TypeError, ValueError):
+        loaded = False
+      device = getattr(worker, "device", "CPU")
+      devices.add(device)
+      memory = None
+      if loaded and callable(getattr(worker, "memory_usage", None)):
         try:
-          loaded = process.is_alive() if process is not None else worker.health().loaded
-        except (ConnectionError, OSError, StageError, TimeoutError):
-          loaded = False
-        memory = worker.memory_usage() if callable(getattr(worker, "memory_usage", None)) else None
-        if memory is not None and process is not None and device.split(":", 1)[0].upper() == "CUDA":
+          memory = worker.memory_usage()
+        except (ConnectionError, KeyError, OSError, StageError, TimeoutError, TypeError, ValueError):
+          memory = None
+      if not isinstance(memory, dict):
+        memory = None
+      if memory is not None and device.split(":", 1)[0].upper() == "CUDA":
+        if process is not None:
           memory["gpu_vram_bytes"] = gpu_processes.get(process.pid)
-          if loaded:
-            gpu_vram = memory["gpu_vram_bytes"]
-            pool_gpu_vram_samples.append(gpu_vram)
-            worker_gpu_vram += gpu_vram or 0
-            hardware = getattr(worker, "hardware", {})
-            capacity = hardware.get("capacity_bytes")
-            if type(capacity) is int:
-              identity = hardware.get("device_id") or f"{device}:{hardware.get('name')}:{capacity}"
-              pool_gpu_capacities[identity] = capacity
-        workers.append({"id": spec.address.range_id, "start_block": spec.start_block, "end_block": spec.end_block,
-          "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
-          "hardware": getattr(worker, "hardware", {"label": device}),
-          "status": "busy" if loaded and active_requests else
-          "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
-      block_count = max((worker["end_block"] for worker in workers), default=0)
-      route_status = "degraded" if any(worker["status"] == "offline" for worker in workers) else "busy" if active_requests else "ready"
-      backend = " + ".join(sorted(devices)) if len(devices) > 1 else next(iter(devices), "CPU")
-      if len(devices) > 1:
-        backend = f"Mixed · {backend}"
-      available_budget = available_gpu_budget(gpus, worker_gpu_vram)
-      current_budget_ceiling = ((self.gpu_budget_bytes + MIB - 1) // MIB) * MIB
-      maximum = max(available_budget, current_budget_ceiling)
-      plan = gpu_plan(self.manifest, self.gpu_budget_bytes) if self.manifest is not None else None
-      contribution = {"enabled": self.route_builder is not None and bool(gpus), "budget_bytes": self.gpu_budget_bytes,
-        "max_budget_bytes": maximum, "available_budget_bytes": available_budget,
-        "current_exceeds_available": self.gpu_budget_bytes > available_budget, "reserve_bytes": GPU_SAFETY_RESERVE_BYTES}
-      if plan is not None:
-        contribution.update({"gpu_blocks": plan.gpu_blocks, "block_count": plan.block_count,
-          "estimated_bytes": plan.estimated_bytes, "base_bytes": plan.base_bytes, "per_block_bytes": plan.per_block_bytes})
-      return {"status": route_status,
-        "model": self.model_id, "backend": backend, "transport": "loopback TCP", "block_count": block_count,
-        "max_context": route.max_context, "active_requests": active_requests, "worker_count": len(workers),
-        "workers": workers, "gpus": gpus, "pool_gpu_worker_count": len(pool_gpu_vram_samples),
-        "pool_gpu_vram_bytes": None if any(value is None for value in pool_gpu_vram_samples) else sum(pool_gpu_vram_samples),
-        "pool_gpu_capacity_bytes": sum(pool_gpu_capacities.values()), "contribution": contribution}
+        if loaded:
+          gpu_vram = memory.get("gpu_vram_bytes")
+          pool_gpu_vram_samples.append(gpu_vram)
+          worker_gpu_vram += gpu_vram or 0
+          hardware = getattr(worker, "hardware", {})
+          capacity = hardware.get("capacity_bytes")
+          if type(capacity) is int:
+            identity = hardware.get("device_id") or f"{device}:{hardware.get('name')}:{capacity}"
+            pool_gpu_capacities[identity] = capacity
+      workers.append({"id": spec.address.range_id, "start_block": spec.start_block, "end_block": spec.end_block,
+        "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
+        "hardware": getattr(worker, "hardware", {"label": device}),
+        "status": "busy" if loaded and active_requests else
+        "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
+    block_count = max((worker["end_block"] for worker in workers), default=0)
+    route_status = "degraded" if any(worker["status"] == "offline" for worker in workers) else "busy" if active_requests else "ready"
+    backend = " + ".join(sorted(devices)) if len(devices) > 1 else next(iter(devices), "CPU")
+    if len(devices) > 1:
+      backend = f"Mixed · {backend}"
+    available_budget = available_gpu_budget(gpus, worker_gpu_vram)
+    current_budget_ceiling = ((gpu_budget_bytes + MIB - 1) // MIB) * MIB
+    maximum = max(available_budget, current_budget_ceiling)
+    plan = gpu_plan(manifest, gpu_budget_bytes) if manifest is not None else None
+    contribution = {"enabled": route_builder is not None and bool(gpus), "budget_bytes": gpu_budget_bytes,
+      "max_budget_bytes": maximum, "available_budget_bytes": available_budget,
+      "current_exceeds_available": gpu_budget_bytes > available_budget, "reserve_bytes": GPU_SAFETY_RESERVE_BYTES}
+    if plan is not None:
+      contribution.update({"gpu_blocks": plan.gpu_blocks, "block_count": plan.block_count,
+        "estimated_bytes": plan.estimated_bytes, "base_bytes": plan.base_bytes, "per_block_bytes": plan.per_block_bytes})
+    transport = "direct P2P nodes" if any(getattr(worker, "is_node", False) for worker in route.workers) else "loopback TCP"
+    return {"status": route_status,
+      "model": self.model_id, "backend": backend, "transport": transport, "block_count": block_count,
+      "max_context": route.max_context, "active_requests": active_requests, "worker_count": len(workers),
+      "workers": workers, "gpus": gpus, "pool_gpu_worker_count": len(pool_gpu_vram_samples),
+      "pool_gpu_vram_bytes": None if any(value is None for value in pool_gpu_vram_samples) else sum(pool_gpu_vram_samples),
+      "pool_gpu_capacity_bytes": sum(pool_gpu_capacities.values()), "contribution": contribution}
 
   def claim_idempotency(self, key: str | None, fingerprint: str) -> Any:
     if key is None:
@@ -383,7 +649,7 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
   def do_GET(self) -> None:
     path = self.path.partition("?")[0]
     if path in ("/", "/dashboard"):
-      encoded = Path(__file__).with_name("dashboard.html").read_bytes()
+      encoded = (Path(__file__).resolve().parents[2] / "web" / "dashboard.html").read_bytes()
       self.send_response(200)
       self.send_header("Content-Type", "text/html; charset=utf-8")
       self.send_header("Content-Length", str(len(encoded)))
@@ -447,8 +713,15 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
     self.end_headers()
     generation = self.server.service.generate(request, request_id)
     decoder = self.server.service.tokenizer.stream_decoder()
+    tool_router = ToolCallRouter(request.tools, request.tool_choice, request.parallel_tool_calls)
     events: list[bytes] = []
     completion_tokens, stopped, disconnected = 0, False, False
+
+    def emit_text(text: str, final: bool = False) -> None:
+      for kind, value in tool_router.feed(text, final):
+        delta = {"content": value} if kind == "content" else {"tool_calls": [value]}
+        self._write_event(self._chunk(request_id, created, request.model, delta), events)
+
     try:
       self._write_event(self._chunk(request_id, created, request.model, {"role": "assistant"}), events)
       while True:
@@ -463,15 +736,12 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
           stopped = True
           break
         completion_tokens += 1
-        text = decoder(token)
-        if text:
-          self._write_event(self._chunk(request_id, created, request.model, {"content": text}), events)
+        emit_text(decoder(token))
       if disconnected:
         return False, tuple(events)
-      tail = decoder()
-      if tail:
-        self._write_event(self._chunk(request_id, created, request.model, {"content": tail}), events)
-      finish_reason = "stop" if stopped else "length" if completion_tokens >= request.max_tokens else "stop"
+      emit_text(decoder(), final=True)
+      finish_reason = "tool_calls" if tool_router.calls else "stop" if stopped else \
+        "length" if completion_tokens >= request.max_tokens else "stop"
       self._write_event(self._chunk(request_id, created, request.model, {}, finish_reason), events)
       if request.include_usage:
         self._write_event({"id": request_id, "object": "chat.completion.chunk", "created": created, "model": request.model,
@@ -509,6 +779,13 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
     generation = self.server.service.generate(request, request_id)
     decoder = self.server.service.tokenizer.stream_decoder()
     tokens, pieces, stopped, disconnected = [], [], False, False
+    tool_router = ToolCallRouter(request.tools, request.tool_choice, request.parallel_tool_calls)
+
+    def emit_text(text: str, final: bool = False) -> None:
+      for kind, value in tool_router.feed(text, final):
+        if kind == "content":
+          pieces.append(value)
+
     try:
       while True:
         if self._client_disconnected():
@@ -522,18 +799,19 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
           stopped = True
           break
         tokens.append(token)
-        if text := decoder(token):
-          pieces.append(text)
-      if tail := decoder():
-        pieces.append(tail)
+        emit_text(decoder(token))
+      emit_text(decoder(), final=True)
     finally:
       generation.close()
     if disconnected:
       return
-    finish_reason = "stop" if stopped else "length" if len(tokens) >= request.max_tokens else "stop"
+    finish_reason = "tool_calls" if tool_router.calls else "stop" if stopped else \
+      "length" if len(tokens) >= request.max_tokens else "stop"
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(pieces) or None}
+    if tool_router.calls:
+      message["tool_calls"] = [{key: value for key, value in call.items() if key != "index"} for call in tool_router.calls]
     response = {"id": request_id, "object": "chat.completion", "created": created, "model": request.model,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces) or None},
-                             "finish_reason": finish_reason}],
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
                 "usage": self._usage(len(request.prompt_ids), len(tokens))}
     return response
 
@@ -624,6 +902,10 @@ def main() -> int:
   parser.add_argument("--gpu-workers", type=int, default=0, help="put this many leading worker ranges on the GPU")
   parser.add_argument("--gpu-device", default="CUDA:PTX", help="tinygrad GPU device setting (default: CUDA:PTX)")
   parser.add_argument("--gpu-budget-mib", type=int, help="cap Pool's estimated VRAM use and assign blocks to fit")
+  parser.add_argument("--route-config", type=Path, help="static P2P node route JSON for the two-range LAN proof")
+  parser.add_argument("--tls-ca", type=Path, help="trusted CA certificate for mutual TLS with P2P nodes")
+  parser.add_argument("--tls-cert", type=Path, help="gateway certificate for mutual TLS with P2P nodes")
+  parser.add_argument("--tls-key", type=Path, help="gateway private key for mutual TLS with P2P nodes")
   parser.add_argument("--max-active-requests", type=int, default=1)
   parser.add_argument("--max-request-bytes", type=int, default=1_048_576)
   parser.add_argument("--default-max-tokens", type=int, default=32)
@@ -633,8 +915,8 @@ def main() -> int:
     digest = check_manifest(args.manifest, args.gguf)
     manifest = json.loads(args.manifest.read_text())
     add_tinygrad_path(manifest["tinygrad_commit"])
-    from pool.coordinator import InProcessCoordinator, cpu_specs
-    from pool.loopback import start_worker
+    from pool.runtime import InProcessCoordinator, cpu_specs
+    from pool.worker import start_worker
     from tinygrad.llm.gguf import gguf_parse
     from tinygrad.llm.tokenizer import SimpleTokenizer
 
@@ -663,13 +945,23 @@ def main() -> int:
     _, gpus = nvidia_memory_usage()
     maximum_budget = available_gpu_budget(gpus, 0)
     profile = gpu_plan(manifest, 2 ** 63 - 1)
-    if args.gpu_budget_mib is not None:
+    tls_context = _node_tls_context(args.tls_ca, args.tls_cert, args.tls_key)
+    if args.route_config is not None:
+      if args.shards != 2 or args.gpu_workers or args.gpu_budget_mib is not None:
+        parser.error("--route-config uses two node ranges and cannot be combined with local GPU options")
+      from pool.node import NodeClient
+      route = _node_route(args.route_config, manifest, digest, NodeClient, tls_context)
+      initial_budget, route_builder = 0, None
+    elif tls_context is not None:
+      parser.error("--tls-* options require --route-config")
+    elif args.gpu_budget_mib is not None:
       if args.gpu_budget_mib < 0:
         parser.error("--gpu-budget-mib must be nonnegative")
       initial_budget = args.gpu_budget_mib * MIB
       if initial_budget > maximum_budget:
         parser.error(f"--gpu-budget-mib exceeds the safe startup limit of {maximum_budget // MIB} MiB")
       route = make_route(initial_budget)
+      route_builder = make_route
     else:
       initial_specs = cpu_specs(manifest, digest, args.shards)
       if not 0 <= args.gpu_workers <= len(initial_specs):
@@ -686,10 +978,11 @@ def main() -> int:
         for worker in workers:
           worker.shutdown()
         raise
+      route_builder = make_route
     service = PoolGateway(manifest["model_id"], tokenizer, PoolGateway.build_template(tokenizer), route,
       max_active_requests=args.max_active_requests, max_request_bytes=args.max_request_bytes,
       default_max_tokens=args.default_max_tokens, manifest=manifest, gpu_budget_bytes=initial_budget,
-      route_builder=make_route)
+      route_builder=route_builder)
     try:
       with PoolHTTPServer((args.host, args.port), service) as server:
         print(f"Pool API ready at http://{args.host}:{args.port} for {manifest['model_id']} | "

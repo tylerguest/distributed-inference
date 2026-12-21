@@ -1,7 +1,7 @@
 import unittest
 from struct import pack
 
-from pool.stage_protocol import (
+from pool.protocol import (
   MAX_SESSION_NS, FakeWorker, OpenSession, Payload, SessionRef, StageAddress, StageError, StageSpec, StageWorker, Step,
   reserve_route,
 )

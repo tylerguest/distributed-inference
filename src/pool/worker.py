@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from pool.stage_protocol import (
+from pool.protocol import (
   OpenSession, Payload, SessionRef, StageAddress, StageError, StageSpec, Step, StepResult, WorkerHealth,
 )
 
@@ -164,8 +164,7 @@ def _worker_main(gguf: str, encoded_spec: dict[str, Any], device: str, startup: 
   server: socket.socket | None = None
   try:
     os.environ["DEV"] = device
-    from pool.coordinator import _stage_worker
-    from pool.model_ranges import load_range
+    from pool.runtime import _stage_worker, load_range
     from tinygrad import Device
 
     spec = _spec(encoded_spec)

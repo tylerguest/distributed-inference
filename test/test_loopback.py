@@ -2,8 +2,8 @@ import socket
 import struct
 import unittest
 
-from pool.loopback import _MAX_FRAME, _FRAME, _recv, _reply, _send, worker_hardware
-from pool.stage_protocol import StageError
+from pool.worker import _MAX_FRAME, _FRAME, _recv, _reply, _send, worker_hardware
+from pool.protocol import StageError
 
 class TestLoopbackFrames(unittest.TestCase):
   def setUp(self):

@@ -1,0 +1,510 @@
+"""Run a user-owned inference stage and forward activations directly to peers."""
+
+import argparse
+from dataclasses import asdict, replace
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import ssl
+from threading import Event, Lock, Thread, current_thread
+from time import monotonic_ns
+from typing import Any
+from uuid import uuid4
+
+from pool.protocol import (
+  MAX_SESSION_NS, NodeEndpoint, OpenSession, Payload, SessionRef, StageError, StageSpec, StageWorker, Step, StepCall,
+  StepResult, WorkerHealth,
+)
+from pool.worker import (
+  _metadata_payload, _metadata_ref, _payload, _ref, _send, _spec, nvidia_memory_usage, process_memory_usage,
+  worker_hardware,
+)
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+MAX_CHAIN_HOPS = 128
+DEFAULT_TIMEOUT = 30.0
+STATUS_TIMEOUT = 2.0
+
+def client_context(cert: Path, key: Path, ca: Path) -> ssl.SSLContext:
+  """Create a client TLS context that verifies peers and presents this node's certificate."""
+  context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(ca))
+  context.minimum_version = ssl.TLSVersion.TLSv1_2
+  context.load_cert_chain(str(cert), str(key))
+  return context
+
+def server_context(cert: Path, key: Path, ca: Path) -> ssl.SSLContext:
+  """Create a server TLS context that requires a certificate signed by the configured CA."""
+  context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+  context.minimum_version = ssl.TLSVersion.TLSv1_2
+  context.load_cert_chain(str(cert), str(key))
+  context.load_verify_locations(cafile=str(ca))
+  context.verify_mode = ssl.CERT_REQUIRED
+  return context
+
+def _is_loopback(host: str) -> bool:
+  try:
+    return ipaddress.ip_address(host.strip("[]")).is_loopback
+  except ValueError:
+    try:
+      addresses = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+      return False
+    return bool(addresses) and all(ipaddress.ip_address(item[4][0]).is_loopback for item in addresses)
+
+def _check_tls(host: str, context: ssl.SSLContext | None, role: str) -> None:
+  if not _is_loopback(host) and context is None:
+    raise ValueError(f"TLS is required for non-loopback {role} links")
+
+def _remaining(deadline_ns: int, now_ns: int | None = None) -> int:
+  remaining = deadline_ns - (monotonic_ns() if now_ns is None else now_ns)
+  if remaining <= 0:
+    raise StageError("INVALID_DEADLINE", "deadline has expired")
+  return remaining
+
+def _local_deadline(remaining_ns: int, now_ns: int | None = None) -> int:
+  if type(remaining_ns) is not int or not 0 < remaining_ns <= MAX_SESSION_NS:
+    raise StageError("INVALID_DEADLINE", "remaining time budget must be positive and at most five minutes")
+  return (monotonic_ns() if now_ns is None else now_ns) + remaining_ns
+
+def _encode_open(opened: OpenSession, now_ns: int | None = None) -> dict[str, Any]:
+  return {"ref": _metadata_ref(opened.ref), "batch_size": opened.batch_size, "max_context": opened.max_context,
+          "remaining_ns": _remaining(opened.expires_ns, now_ns)}
+
+def _decode_open(value: dict[str, Any], now_ns: int | None = None) -> OpenSession:
+  return OpenSession(_ref(value["ref"]), value["batch_size"], value["max_context"],
+                     _local_deadline(value["remaining_ns"], now_ns))
+
+def _encode_step(request: Step, now_ns: int | None = None) -> dict[str, Any]:
+  return {
+    "ref": _metadata_ref(request.ref),
+    "index": request.index,
+    "position": request.position,
+    "operation": request.operation,
+    "payload": _metadata_payload(request.payload),
+    "remaining_ns": _remaining(request.deadline_ns, now_ns),
+  }
+
+def _decode_step(value: dict[str, Any], data: bytes, now_ns: int | None = None) -> Step:
+  payload = _payload(value["payload"], data)
+  return Step(_ref(value["ref"]), value["index"], value["position"], value["operation"], payload,
+              _local_deadline(value["remaining_ns"], now_ns))
+
+def _encode_call(endpoint: NodeEndpoint, call: StepCall, now_ns: int | None = None) -> dict[str, Any]:
+  value = asdict(call)
+  value.pop("deadline_ns")
+  value["remaining_ns"] = _remaining(call.deadline_ns, now_ns)
+  return {"endpoint": asdict(endpoint), "call": value}
+
+def _decode_call(value: dict[str, Any], now_ns: int | None = None) -> tuple[NodeEndpoint, StepCall]:
+  endpoint = NodeEndpoint(**value["endpoint"])
+  call_value = value["call"]
+  return endpoint, StepCall(_ref(call_value["ref"]), call_value["index"], call_value["position"],
+                            call_value["operation"], _local_deadline(call_value["remaining_ns"], now_ns))
+
+def _result_metadata(result: StepResult) -> dict[str, Any]:
+  return {"ref": _metadata_ref(result.ref), "index": result.index, "next_position": result.next_position,
+          "payload": _metadata_payload(result.payload), "replayed": result.replayed}
+
+def _result(value: dict[str, Any], data: bytes) -> StepResult:
+  return StepResult(_ref(value["ref"]), value["index"], value["next_position"], _payload(value["payload"], data),
+                    value.get("replayed", False))
+
+def _connect(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float) -> socket.socket:
+  _check_tls(endpoint.host, tls_context, "client")
+  connection = socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+  connection.settimeout(timeout)
+  if tls_context is not None:
+    try:
+      return tls_context.wrap_socket(connection, server_hostname=endpoint.host)
+    except BaseException:
+      connection.close()
+      raise
+  return connection
+
+def _rpc(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float,
+         metadata: dict[str, Any], data: bytes = b"") -> tuple[dict[str, Any], bytes]:
+  from pool.worker import _recv
+
+  try:
+    with _connect(endpoint, tls_context, timeout) as connection:
+      _send(connection, metadata, data)
+      response, payload = _recv(connection)
+  except (OSError, TimeoutError, ssl.SSLError) as error:
+    raise StageError("PEER_UNAVAILABLE", f"node {endpoint.node_id} at {endpoint.host}:{endpoint.port} failed: {error}") from error
+  if not response.get("ok"):
+    error = response.get("error", {})
+    raise StageError(str(error.get("code", "REMOTE_ERROR")), str(error.get("message", "remote node failed")))
+  return response, payload
+
+class NodeServer:
+  """Serve one loaded range and forward each activation to its next peer over a direct connection."""
+
+  def __init__(self, address: tuple[str, int], worker: StageWorker, node_id: str | None = None, device: str = "CPU",
+               hardware: dict[str, Any] | None = None, server_context: ssl.SSLContext | None = None,
+               client_context: ssl.SSLContext | None = None, timeout: float = DEFAULT_TIMEOUT):
+    host, port = address
+    if not host or type(port) is not int or not 0 <= port < 65536 or timeout <= 0:
+      raise ValueError("node server needs a host, valid port, and positive timeout")
+    _check_tls(host, server_context, "server")
+    self.worker, self.device, self.hardware = worker, device, hardware or worker_hardware(device)
+    self.node_id = node_id or uuid4().hex
+    if not self.node_id:
+      raise ValueError("node ID must be nonempty")
+    self.client_context, self.timeout = client_context, timeout
+    self._deadline_lock = Lock()
+    self._session_deadlines: dict[SessionRef, int] = {}
+    self._lifecycle_lock = Lock()
+    self._ready = Event()
+    self._closing = False
+    self._closed = False
+    self._serve_thread: Thread | None = None
+    self._serving = False
+
+    class Handler(socketserver.BaseRequestHandler):
+      def handle(inner_self) -> None:
+        inner_self.request.settimeout(timeout)
+        self._handle(inner_self.request)
+
+    class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+      allow_reuse_address = True
+      daemon_threads = True
+
+      def get_request(inner_self) -> tuple[socket.socket, Any]:
+        connection, client = super().get_request()
+        connection.settimeout(timeout)
+        if server_context is not None:
+          try:
+            connection = server_context.wrap_socket(connection, server_side=True)
+          except BaseException:
+            connection.close()
+            raise
+        return connection, client
+
+    self._server = Server((host, port), Handler)
+    self._server.timeout = timeout
+    self._server.service_actions = self._ready.set
+    bound_host, bound_port = self._server.server_address[:2]
+    self.address = (bound_host, bound_port)
+    self.endpoint = NodeEndpoint(bound_host, bound_port, self.node_id)
+
+  def _forward(self, endpoint: NodeEndpoint, call: StepCall, payload: Payload,
+               remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
+    step = Step(call.ref, call.index, call.position, call.operation, payload, call.deadline_ns)
+    metadata = {"op": "chain", "step": _encode_step(step), "hops": [_encode_call(peer, next_call) for peer, next_call in remaining]}
+    response, data = _rpc(endpoint, self.client_context, self.timeout, metadata, payload.data)
+    return _result(response["result"], data)
+
+  def _handle(self, connection: socket.socket) -> None:
+    from pool.worker import _recv
+
+    try:
+      request, data = _recv(connection)
+      self._prune_session_deadlines()
+      operation = request.get("op")
+      if operation == "health":
+        self._respond(connection, {"health": asdict(self.worker.health()), "node_id": self.node_id,
+                                   "spec": asdict(self.worker.spec), "device": self.device, "hardware": self.hardware})
+        return
+      if operation == "open":
+        opened = _decode_open(request["opened"])
+        with self._deadline_lock:
+          previous_expiry = self._session_deadlines.get(opened.ref)
+        if previous_expiry is not None:
+          if previous_expiry <= monotonic_ns():
+            raise StageError("SESSION_UNAVAILABLE", "node session lease has expired")
+          opened = replace(opened, expires_ns=previous_expiry)
+        created = self.worker.open_session(opened)
+        with self._deadline_lock:
+          self._session_deadlines.setdefault(opened.ref, opened.expires_ns)
+        self._respond(connection, {"opened": created})
+        return
+      if operation in ("step", "chain"):
+        step = _decode_step(request["step"], data)
+        with self._deadline_lock:
+          session_expiry = self._session_deadlines.get(step.ref)
+        if session_expiry is not None:
+          if session_expiry <= monotonic_ns():
+            raise StageError("SESSION_UNAVAILABLE", "node session lease has expired")
+          step = replace(step, deadline_ns=min(step.deadline_ns, session_expiry))
+        result = self.worker.step(step)
+        hops = request.get("hops", []) if operation == "chain" else []
+        if not isinstance(hops, list) or len(hops) > MAX_CHAIN_HOPS:
+          raise StageError("INVALID_ROUTE", f"route can contain at most {MAX_CHAIN_HOPS} downstream nodes")
+        if hops:
+          endpoint, call = _decode_call(hops[0])
+          result = self._forward(endpoint, call, result.payload, tuple(_decode_call(hop) for hop in hops[1:]))
+        self._respond(connection, {"result": _result_metadata(result)}, result.payload.data)
+        return
+      if operation in ("close", "cancel"):
+        ref = _ref(request["ref"])
+        method = self.worker.close_session if operation == "close" else self.worker.cancel_session
+        method(ref)
+        with self._deadline_lock:
+          self._session_deadlines.pop(ref, None)
+        self._respond(connection, {})
+        return
+      if operation == "memory":
+        self._respond(connection, {"memory": self._memory_usage()})
+        return
+      self._respond(connection, {}, error=StageError("UNKNOWN_OPERATION", "unknown node RPC operation"))
+    except StageError as error:
+      self._respond(connection, {}, error=error)
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+      self._respond(connection, {}, error=StageError("BAD_REQUEST", str(error)))
+    except (OSError, TimeoutError, ssl.SSLError):
+      return
+    except Exception as error:
+      self._respond(connection, {}, error=StageError("NODE_ERROR", str(error)))
+
+  @staticmethod
+  def _respond(connection: socket.socket, metadata: dict[str, Any], data: bytes = b"", error: StageError | None = None) -> None:
+    response = {"ok": False, "error": {"code": error.code, "message": str(error)}} if error else {"ok": True, **metadata}
+    try:
+      _send(connection, response, data)
+    except OSError:
+      pass
+
+  def _prune_session_deadlines(self) -> None:
+    now = monotonic_ns()
+    with self._deadline_lock:
+      expired = [ref for ref, deadline in self._session_deadlines.items() if deadline <= now]
+      for ref in expired:
+        self._session_deadlines.pop(ref, None)
+
+  def _memory_usage(self) -> dict[str, Any]:
+    process = process_memory_usage(os.getpid())
+    gpu_processes, devices = nvidia_memory_usage()
+    return {"pid": os.getpid(), **process, "gpu_vram_bytes": gpu_processes.get(os.getpid()), "gpus": devices}
+
+  def serve_forever(self) -> None:
+    with self._lifecycle_lock:
+      if self._closing or self._closed:
+        self._ready.set()
+        return
+      self._serving = True
+    try:
+      self._server.serve_forever(poll_interval=0.1)
+    finally:
+      with self._lifecycle_lock:
+        self._serving = False
+        self._ready.set()
+
+  def start(self) -> "NodeServer":
+    with self._lifecycle_lock:
+      if self._closing or self._closed:
+        raise RuntimeError("node server is shutting down or closed")
+      if not self._serving and (self._serve_thread is None or not self._serve_thread.is_alive()):
+        self._ready.clear()
+        self._serve_thread = Thread(target=self.serve_forever, name=f"pool-node-{self.node_id}", daemon=True)
+        try:
+          self._serve_thread.start()
+        except BaseException:
+          self._serve_thread = None
+          self._ready.set()
+          raise
+      thread = self._serve_thread
+    if not self._ready.wait(self.timeout):
+      raise TimeoutError("node server did not enter its accept loop before the startup timeout")
+    with self._lifecycle_lock:
+      if self._closing or self._closed:
+        raise RuntimeError("node server shut down while starting")
+      if not self._serving or thread is not None and not thread.is_alive():
+        raise RuntimeError("node server stopped before becoming ready")
+    return self
+
+  def shutdown(self) -> None:
+    with self._lifecycle_lock:
+      if self._closed:
+        return
+      self._closing = True
+      thread = self._serve_thread
+      was_started = self._serving or thread is not None
+    if was_started:
+      self._ready.wait(self.timeout)
+      with self._lifecycle_lock:
+        serving = self._serving
+      if serving:
+        self._server.shutdown()
+    if thread is not None and thread is not current_thread() and thread.is_alive():
+      thread.join(timeout=self.timeout)
+    self._server.server_close()
+    with self._lifecycle_lock:
+      self._closed = True
+
+  close = shutdown
+
+  def __enter__(self) -> "NodeServer":
+    return self.start()
+
+  def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+    self.shutdown()
+
+class NodeClient:
+  """Connect to one remote stage node using the same API as an in-process StageWorker."""
+
+  is_node = True
+
+  def __init__(self, spec: StageSpec, endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None = None,
+               timeout: float = DEFAULT_TIMEOUT):
+    if timeout <= 0:
+      raise ValueError("node client timeout must be positive")
+    _check_tls(endpoint.host, tls_context, "client")
+    self.spec, self.endpoint, self.tls_context, self.timeout = spec, endpoint, tls_context, timeout
+    self.node_id, self.device, self.hardware = endpoint.node_id, "unknown", {}
+    self._open_lock = Lock()
+    self._opened: dict[SessionRef, tuple[OpenSession, dict[str, Any], bool | None]] = {}
+
+  def _rpc(self, metadata: dict[str, Any], data: bytes = b"", timeout: float | None = None) -> tuple[dict[str, Any], bytes]:
+    return _rpc(self.endpoint, self.tls_context, self.timeout if timeout is None else timeout, metadata, data)
+
+  def _rpc_retry(self, metadata: dict[str, Any], data: bytes = b"", timeout: float | None = None) -> tuple[dict[str, Any], bytes]:
+    try:
+      return self._rpc(metadata, data, timeout)
+    except StageError as error:
+      if error.code != "PEER_UNAVAILABLE":
+        raise
+      try:
+        return self._rpc(metadata, data, timeout)
+      except StageError as retry_error:
+        raise retry_error from error
+
+  def health(self) -> WorkerHealth:
+    response, _ = self._rpc({"op": "health"}, timeout=min(self.timeout, STATUS_TIMEOUT))
+    if response.get("node_id") != self.endpoint.node_id:
+      raise StageError("WRONG_NODE", f"expected node {self.endpoint.node_id}, received {response.get('node_id')}")
+    if _spec(response["spec"]) != self.spec:
+      raise StageError("WRONG_STAGE", "remote node serves a different model manifest or block range")
+    if not isinstance(response.get("hardware"), dict) or not isinstance(response.get("device"), str):
+      raise StageError("INVALID_HEALTH", "remote node did not report hardware and device information")
+    self.node_id, self.device, self.hardware = response["node_id"], response["device"], response["hardware"]
+    return WorkerHealth(**response["health"])
+
+  def open_session(self, opened: OpenSession) -> bool:
+    with self._open_lock:
+      cached = self._opened.get(opened.ref)
+      same_intent = cached is not None and cached[0] == opened
+      wire = cached[1] if same_intent else _encode_open(opened)
+      was_pending = same_intent and cached[2] is None
+      new_intent = not same_intent
+      if not same_intent:
+        self._opened[opened.ref] = (opened, wire, None)
+      metadata = {"op": "open", "opened": wire}
+      try:
+        response, _ = self._rpc(metadata)
+      except StageError as error:
+        if error.code != "PEER_UNAVAILABLE":
+          if cached is None:
+            self._opened.pop(opened.ref, None)
+          else:
+            self._opened[opened.ref] = cached
+          raise
+        try:
+          response, _ = self._rpc(metadata)
+        except StageError as retry_error:
+          try:
+            self._rpc_retry({"op": "close", "ref": _metadata_ref(opened.ref)}, timeout=min(self.timeout, STATUS_TIMEOUT))
+          except StageError:
+            pass
+          self._opened.pop(opened.ref, None)
+          raise retry_error from error
+        owned = new_intent or was_pending or bool(response["opened"])
+        self._opened[opened.ref] = (opened, wire, owned)
+        return owned
+      owned = was_pending or bool(response["opened"])
+      self._opened[opened.ref] = (opened, wire, owned)
+      return owned
+
+  def step(self, request: Step) -> StepResult:
+    response, data = self._rpc_retry({"op": "step", "step": _encode_step(request)}, request.payload.data)
+    return _result(response["result"], data)
+
+  def forward_step(self, request: Step, hops: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
+    if len(hops) > MAX_CHAIN_HOPS:
+      raise ValueError(f"route can contain at most {MAX_CHAIN_HOPS} downstream nodes")
+    metadata = {"op": "chain", "step": _encode_step(request), "hops": [_encode_call(endpoint, call) for endpoint, call in hops]}
+    response, data = self._rpc_retry(metadata, request.payload.data)
+    return _result(response["result"], data)
+
+  def close_session(self, ref: SessionRef) -> None:
+    self._rpc_retry({"op": "close", "ref": _metadata_ref(ref)})
+    with self._open_lock:
+      self._opened.pop(ref, None)
+
+  def cancel_session(self, ref: SessionRef) -> None:
+    self._rpc_retry({"op": "cancel", "ref": _metadata_ref(ref)})
+    with self._open_lock:
+      self._opened.pop(ref, None)
+
+  def memory_usage(self) -> dict[str, Any]:
+    response, _ = self._rpc({"op": "memory"}, timeout=min(self.timeout, STATUS_TIMEOUT))
+    return response["memory"]
+
+  def shutdown(self) -> None:
+    """A gateway cannot stop a user-owned node process."""
+
+def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+  if any(value is not None for value in (args.tls_ca, args.tls_cert, args.tls_key)) and not all(
+    value is not None for value in (args.tls_ca, args.tls_cert, args.tls_key)
+  ):
+    parser.error("--tls-ca, --tls-cert, and --tls-key must be provided together")
+  try:
+    os.environ["DEV"] = args.device
+    from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
+
+    manifest_path = args.manifest or DEFAULT_MANIFEST
+    model_path = args.gguf or DEFAULT_MODEL_CACHE
+    digest = check_manifest(manifest_path, model_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    add_tinygrad_path(manifest["tinygrad_commit"])
+    from pool.runtime import _stage_worker, cpu_specs, load_range
+    from tinygrad import Device
+
+    specs = cpu_specs(manifest, digest)
+    if not 0 <= args.range_index < len(specs):
+      raise ValueError(f"range index must be between 0 and {len(specs) - 1}")
+    spec = specs[args.range_index]
+    model = load_range(model_path, spec.start_block, spec.end_block, spec.max_context, Device.DEFAULT)
+    worker = _stage_worker(model, spec)
+    local_server_context = server_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
+    local_client_context = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
+    node = NodeServer((args.host, args.port), worker, node_id=args.node_id, device=args.device,
+                      hardware=worker_hardware(args.device), server_context=local_server_context,
+                      client_context=local_client_context)
+    print(f"Pool node {node.node_id} serving {spec.address.range_id} ({spec.start_block}:{spec.end_block}) "
+          f"at {node.address[0]}:{node.address[1]} on {args.device}", flush=True)
+    try:
+      node.serve_forever()
+    except KeyboardInterrupt:
+      pass
+    finally:
+      node.shutdown()
+    return 0
+  except (OSError, RuntimeError, ValueError, KeyError) as error:
+    print(f"node startup failed: {error}", file=__import__("sys").stderr)
+    return 1
+
+def main() -> int:
+  parser = argparse.ArgumentParser(description=__doc__)
+  commands = parser.add_subparsers(dest="command", required=True)
+  serve = commands.add_parser("serve", help="verify and serve one model range as a user-run P2P node")
+  serve.add_argument("--gguf", type=Path, help="verified model artifact; defaults to the tinygrad download cache")
+  serve.add_argument("--manifest", type=Path, help="model manifest; defaults to the pinned SmolLM2 profile")
+  serve.add_argument("--range-index", type=int, required=True, help="zero-based manifest range hosted by this node")
+  serve.add_argument("--host", default=DEFAULT_HOST, help="listen address (loopback by default; external links require mTLS)")
+  serve.add_argument("--port", type=int, default=DEFAULT_PORT, help="listen port")
+  serve.add_argument("--node-id", default=None, help="stable node identity; defaults to a random ID for this process")
+  serve.add_argument("--device", default="CPU", help="tinygrad device, such as CPU or CUDA:PTX")
+  serve.add_argument("--tls-ca", type=Path, help="CA certificate used to authenticate peers")
+  serve.add_argument("--tls-cert", type=Path, help="this node's TLS certificate")
+  serve.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
+  args = parser.parse_args()
+  if args.command == "serve":
+    return _serve(args, serve)
+  return 2
+
+if __name__ == "__main__":
+  raise SystemExit(main())

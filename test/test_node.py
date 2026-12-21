@@ -1,0 +1,369 @@
+import json
+import socket
+import unittest
+from pathlib import Path
+from struct import pack, unpack
+from threading import Barrier, Thread
+from time import monotonic, monotonic_ns, sleep
+
+from pool.node import (
+  NodeClient,
+  NodeServer,
+  _decode_call,
+  _decode_open,
+  _decode_step,
+  _encode_call,
+  _encode_open,
+  _encode_step,
+)
+from pool.protocol import (
+  MAX_SESSION_NS,
+  NodeEndpoint,
+  OpenSession,
+  Payload,
+  SessionRef,
+  StageAddress,
+  StageError,
+  StageSpec,
+  StageWorker,
+  Step,
+  StepCall,
+  reserve_route,
+)
+
+
+class TestNodeClientServer(unittest.TestCase):
+  def setUp(self):
+    self.spec = StageSpec(StageAddress(1, "manifest", "range-00"), 0, 1, "tokens", "logits", 2, 8, 8, 4, "float32")
+    self.worker = self.make_worker(self.spec, "single")
+    self.server = self.start_node(self.worker, "single-node", self.spec, {"kind": "CPU", "name": "loopback"})
+    self.client = NodeClient(self.spec, self.server.endpoint)
+
+  def tearDown(self):
+    self.server.shutdown()
+
+  @staticmethod
+  def make_worker(spec, name, calls=None):
+    def make_runner(opened):
+      def run(step):
+        if calls is not None:
+          calls.append((name, step.index, step.position, step.operation, step.payload.dtype, step.payload.shape))
+        return Payload("float32", (1, 8), pack("<8f", *range(8)))
+
+      return run
+
+    worker = StageWorker(spec, 64, make_runner)
+    worker.load_range(spec.address)
+    return worker
+
+  @staticmethod
+  def start_node(worker, node_id, spec, hardware=None):
+    server = NodeServer(("127.0.0.1", 0), worker, node_id=node_id, device="CPU", hardware=hardware)
+    server.start()
+    return server
+
+  def test_health_exposes_node_metadata_and_session_rpc_opens_and_closes(self):
+    health = self.client.health()
+    self.assertEqual(self.client.node_id, "single-node")
+    self.assertEqual(self.client.spec, self.spec)
+    self.assertEqual(self.client.device, "CPU")
+    self.assertEqual(self.client.hardware, {"kind": "CPU", "name": "loopback"})
+    self.assertTrue(health.loaded)
+    self.assertEqual(health.worker_instance, self.worker.health().worker_instance)
+
+    ref = SessionRef(self.spec.address, health.worker_instance, "request-00", "session-00", 0)
+    opened = OpenSession(ref, 1, 8, monotonic_ns() + MAX_SESSION_NS)
+    self.assertTrue(self.client.open_session(opened))
+    self.assertFalse(self.client.open_session(opened))
+    self.assertEqual(self.worker.health().active_sessions, 1)
+    self.client.close_session(ref)
+    self.assertEqual(self.worker.health().active_sessions, 0)
+
+  def test_non_loopback_client_requires_tls(self):
+    endpoint = NodeEndpoint("192.0.2.10", 24120, "remote-node")
+    with self.assertRaisesRegex(ValueError, "TLS"):
+      NodeClient(self.spec, endpoint)
+
+  def test_non_loopback_server_requires_tls(self):
+    with self.assertRaisesRegex(ValueError, "TLS"):
+      NodeServer(("0.0.0.0", 0), self.worker, node_id="public-node")
+
+  def test_start_shutdown_races_finish_without_a_listening_socket(self):
+    for iteration in range(5):
+      worker = self.make_worker(self.spec, f"lifecycle-{iteration}")
+      server = NodeServer(("127.0.0.1", 0), worker, node_id=f"lifecycle-{iteration}", timeout=1.0)
+      barrier = Barrier(3)
+      outcomes = []
+
+      def start_server():
+        barrier.wait(timeout=2)
+        try:
+          server.start()
+        except RuntimeError as error:
+          outcomes.append(("start_rejected", error))
+        except BaseException as error:
+          outcomes.append(("start_failed", error))
+        else:
+          outcomes.append(("started", None))
+
+      def stop_server():
+        barrier.wait(timeout=2)
+        try:
+          server.shutdown()
+        except BaseException as error:
+          outcomes.append(("stop_failed", error))
+        else:
+          outcomes.append(("stopped", None))
+
+      starter = Thread(target=start_server, daemon=True)
+      stopper = Thread(target=stop_server, daemon=True)
+      starter.start()
+      stopper.start()
+      barrier.wait(timeout=2)
+      starter.join(timeout=3)
+      stopper.join(timeout=3)
+
+      self.assertFalse(starter.is_alive(), f"start hung during race {iteration}")
+      self.assertFalse(stopper.is_alive(), f"shutdown hung during race {iteration}")
+      self.assertFalse(any(name.endswith("_failed") for name, _ in outcomes), outcomes)
+      self.assertIn([name for name, _ in outcomes if name.startswith("start")][0], {"started", "start_rejected"})
+      self.assertEqual([name for name, _ in outcomes].count("stopped"), 1)
+      if server._serve_thread is not None:
+        self.assertFalse(server._serve_thread.is_alive())
+      with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.1)
+        with self.assertRaises(OSError):
+          probe.connect(server.address)
+
+  def test_deadline_wire_budgets_translate_between_monotonic_origins(self):
+    sender_now, receiver_now, budget = 8_000_000_000, 3_000_000_000_000, 120_000_000
+    sender_deadline = sender_now + budget
+    ref = SessionRef(self.spec.address, "remote-worker", "request-clock", "session-clock", 0)
+    opened = OpenSession(ref, 1, 8, sender_deadline)
+    step = Step(ref, 0, 0, "prefill", Payload("int32", (1, 1), pack("<i", 2)), sender_deadline)
+    call = StepCall(ref, 0, 0, "prefill", sender_deadline)
+
+    open_wire = _encode_open(opened, now_ns=sender_now)
+    step_wire = _encode_step(step, now_ns=sender_now)
+    call_wire = _encode_call(NodeEndpoint("127.0.0.1", 9000, "remote-node"), call, now_ns=sender_now)
+    self.assertEqual(open_wire["remaining_ns"], budget)
+    self.assertNotIn("expires_ns", open_wire)
+    self.assertEqual(step_wire["remaining_ns"], budget)
+    self.assertNotIn("deadline_ns", step_wire)
+    self.assertEqual(call_wire["call"]["remaining_ns"], budget)
+    self.assertNotIn("deadline_ns", call_wire["call"])
+
+    remote_open = _decode_open(open_wire, now_ns=receiver_now)
+    remote_step = _decode_step(step_wire, step.payload.data, now_ns=receiver_now)
+    remote_endpoint, remote_call = _decode_call(call_wire, now_ns=receiver_now)
+    expected_deadline = receiver_now + budget
+    self.assertEqual(remote_open.expires_ns, expected_deadline)
+    self.assertEqual(remote_step.deadline_ns, expected_deadline)
+    self.assertEqual(remote_call.deadline_ns, expected_deadline)
+    self.assertNotEqual(expected_deadline, sender_deadline)
+    self.assertEqual(remote_endpoint, NodeEndpoint("127.0.0.1", 9000, "remote-node"))
+
+
+class TestPeerForwarding(unittest.TestCase):
+  def setUp(self):
+    self.events = []
+    self.inputs = []
+    self.specs = (
+      StageSpec(StageAddress(1, "manifest", "first"), 0, 1, "tokens", "hidden", 2, 8, 8, 4, "float32"),
+      StageSpec(StageAddress(1, "manifest", "final"), 1, 2, "hidden", "logits", 2, 8, 8, 4, "float32"),
+    )
+    self.workers = tuple(self.make_worker(spec, index) for index, spec in enumerate(self.specs))
+    self.servers = (
+      NodeServer(("127.0.0.1", 0), self.workers[0], node_id="node-a", device="CPU"),
+      NodeServer(("127.0.0.1", 0), self.workers[1], node_id="node-b", device="CPU"),
+    )
+    for server in self.servers:
+      server.start()
+    self.addCleanup(self.stop_servers)
+    self.clients = tuple(NodeClient(spec, server.endpoint) for spec, server in zip(self.specs, self.servers))
+    self.deadline_ns = monotonic_ns() + MAX_SESSION_NS
+    self.refs = tuple(
+      SessionRef(spec.address, worker.health().worker_instance, "request-01", "session-01", 0) for spec, worker in zip(self.specs, self.workers)
+    )
+    self.opened = tuple(OpenSession(ref, 1, 8, self.deadline_ns) for ref in self.refs)
+    for client, opened in zip(self.clients, self.opened):
+      self.assertTrue(client.open_session(opened))
+
+  def stop_servers(self):
+    for server in self.servers:
+      server.shutdown()
+
+  @staticmethod
+  def drop_reply_once(server, matches):
+    original = server._respond
+    state = {"dropped": False}
+
+    def respond(connection, metadata, data=b"", error=None):
+      if not state["dropped"] and matches(metadata, error):
+        state["dropped"] = True
+        return
+      original(connection, metadata, data, error)
+
+    server._respond = respond
+    return state
+
+  @staticmethod
+  def restore_responder(server):
+    del server._respond
+
+  def make_worker(self, spec, index):
+    name = "a" if index == 0 else "b"
+
+    def make_runner(opened):
+      def run(step):
+        self.events.append((name, step.index, step.position, step.operation))
+        if name == "a":
+          tokens = unpack(f"<{step.payload.shape[1]}i", step.payload.data)
+          hidden = tuple(value for token in tokens for value in (float(token), float(token) + 0.5))
+          payload = Payload("float32", (1, len(tokens), 2), pack(f"<{len(hidden)}f", *hidden))
+        else:
+          self.inputs.append(step.payload)
+          values = unpack(f"<{len(step.payload.data) // 4}f", step.payload.data)
+          total = sum(values[-2:])
+          logits = tuple(total + value for value in range(spec.vocab_size))
+          payload = Payload("float32", (1, spec.vocab_size), pack(f"<{spec.vocab_size}f", *logits))
+        return payload
+
+      return run
+
+    worker = StageWorker(spec, 64, make_runner)
+    worker.load_range(spec.address)
+    return worker
+
+  def test_gateway_input_goes_to_first_node_and_hidden_flows_peer_to_peer(self):
+    first_ref, final_ref = self.refs
+    first_call = Step(first_ref, 0, 0, "prefill", Payload("int32", (1, 2), pack("<2i", 2, 3)), self.deadline_ns)
+    final_call = StepCall(final_ref, 0, 0, "prefill", self.deadline_ns)
+    first_result = self.clients[0].forward_step(first_call, ((self.servers[1].endpoint, final_call),))
+
+    self.assertEqual(first_result.ref, final_ref)
+    self.assertEqual(first_result.index, 0)
+    self.assertEqual(first_result.next_position, 2)
+    self.assertEqual(first_result.payload, Payload("float32", (1, 8), pack("<8f", *[6.5 + i for i in range(8)])))
+    self.assertEqual(self.inputs, [Payload("float32", (1, 2, 2), pack("<4f", 2.0, 2.5, 3.0, 3.5))])
+    self.assertEqual(self.events, [("a", 0, 0, "prefill"), ("b", 0, 0, "prefill")])
+
+    replay = self.clients[0].forward_step(first_call, ((self.servers[1].endpoint, final_call),))
+    self.assertTrue(replay.replayed)
+    self.assertEqual(replay.payload, first_result.payload)
+    self.assertEqual(self.events, [("a", 0, 0, "prefill"), ("b", 0, 0, "prefill")])
+
+    decode = Step(first_ref, 1, 2, "decode", Payload("int32", (1, 1), pack("<i", 4)), self.deadline_ns)
+    decode_call = StepCall(final_ref, 1, 2, "decode", self.deadline_ns)
+    decode_result = self.clients[0].forward_step(decode, ((self.servers[1].endpoint, decode_call),))
+    self.assertEqual(decode_result.ref, final_ref)
+    self.assertEqual(decode_result.index, 1)
+    self.assertEqual(decode_result.next_position, 3)
+    self.assertEqual(decode_result.payload, Payload("float32", (1, 8), pack("<8f", *[8.5 + i for i in range(8)])))
+    self.assertEqual(self.inputs[1], Payload("float32", (1, 1, 2), pack("<2f", 4.0, 4.5)))
+    self.assertEqual(
+      self.events,
+      [
+        ("a", 0, 0, "prefill"),
+        ("b", 0, 0, "prefill"),
+        ("a", 1, 2, "decode"),
+        ("b", 1, 2, "decode"),
+      ],
+    )
+
+  def test_inprocess_coordinator_uses_node_clients_and_closes_sessions(self):
+    for client, ref in zip(self.clients, self.refs):
+      client.close_session(ref)
+    self.events.clear()
+    self.inputs.clear()
+
+    root = Path(__file__).resolve().parents[1]
+    manifest = json.loads((root / "manifests" / "smollm2-135m-instruct-q8_0.json").read_text())
+    from pool.model import add_tinygrad_path
+
+    add_tinygrad_path(manifest["tinygrad_commit"])
+    from pool.runtime import InProcessCoordinator
+
+    coordinator = InProcessCoordinator(self.clients)
+    stages = []
+    tokens = list(coordinator.generate((2, 3), 2, on_event=stages.append, request_id="coordinator-request"))
+
+    self.assertEqual(tokens, [7, 7])
+    self.assertEqual(
+      self.events,
+      [
+        ("a", 0, 0, "prefill"),
+        ("b", 0, 0, "prefill"),
+        ("a", 1, 2, "decode"),
+        ("b", 1, 2, "decode"),
+      ],
+    )
+    self.assertEqual([(event.operation, event.step, event.position) for event in stages], [("prefill", 0, 0), ("decode", 1, 2)])
+    self.assertEqual([event.scope for event in stages], ["route", "route"])
+    self.assertEqual([worker.health().active_sessions for worker in self.workers], [0, 0])
+
+  def test_ambiguous_open_reply_is_reconciled_and_route_cleanup_owns_session(self):
+    for client, ref in zip(self.clients, self.refs):
+      client.close_session(ref)
+    deadline = monotonic_ns() + MAX_SESSION_NS
+    refs = tuple(
+      SessionRef(spec.address, worker.health().worker_instance, "retry-open", "retry-open", 0) for spec, worker in zip(self.specs, self.workers)
+    )
+    opened = tuple(OpenSession(ref, 1, 8, deadline) for ref in refs)
+    dropped = self.drop_reply_once(self.servers[0], lambda metadata, error: metadata.get("opened") is True)
+    try:
+      with reserve_route(tuple(zip(self.clients, opened))):
+        self.assertTrue(dropped["dropped"])
+        self.assertEqual([worker.health().active_sessions for worker in self.workers], [1, 1])
+    finally:
+      self.restore_responder(self.servers[0])
+    self.assertEqual([worker.health().active_sessions for worker in self.workers], [0, 0])
+
+  def test_lost_forward_reply_is_retried_in_the_same_call(self):
+    first_ref, final_ref = self.refs
+    request = Step(first_ref, 0, 0, "prefill", Payload("int32", (1, 2), pack("<2i", 2, 3)), self.deadline_ns)
+    call = StepCall(final_ref, 0, 0, "prefill", self.deadline_ns)
+    dropped = self.drop_reply_once(self.servers[0], lambda metadata, error: "result" in metadata)
+    try:
+      result = self.clients[0].forward_step(request, ((self.servers[1].endpoint, call),))
+      self.assertTrue(dropped["dropped"])
+      self.assertTrue(result.replayed)
+      self.assertEqual(result.payload, Payload("float32", (1, 8), pack("<8f", *[6.5 + i for i in range(8)])))
+      self.assertEqual(self.events, [("a", 0, 0, "prefill"), ("b", 0, 0, "prefill")])
+    finally:
+      self.restore_responder(self.servers[0])
+
+  def test_lost_close_ack_is_retried_idempotently(self):
+    dropped = self.drop_reply_once(self.servers[0], lambda metadata, error: not metadata and error is None)
+    try:
+      self.clients[0].close_session(self.refs[0])
+      self.assertTrue(dropped["dropped"])
+      self.assertEqual(self.workers[0].health().active_sessions, 0)
+      self.clients[1].close_session(self.refs[1])
+    finally:
+      self.restore_responder(self.servers[0])
+    self.assertEqual([worker.health().active_sessions for worker in self.workers], [0, 0])
+
+  def test_health_rpc_obeys_client_timeout(self):
+    original = self.servers[0]._respond
+
+    def delayed_health(connection, metadata, data=b"", error=None):
+      if "health" in metadata:
+        sleep(0.3)
+      original(connection, metadata, data, error)
+
+    self.servers[0]._respond = delayed_health
+    client = NodeClient(self.specs[0], self.servers[0].endpoint, timeout=0.05)
+    try:
+      started = monotonic()
+      with self.assertRaises(StageError) as failure:
+        client.health()
+      elapsed = monotonic() - started
+      self.assertEqual(failure.exception.code, "PEER_UNAVAILABLE")
+      self.assertLess(elapsed, 0.25)
+    finally:
+      self.restore_responder(self.servers[0])
+
+
+if __name__ == "__main__":
+  unittest.main()

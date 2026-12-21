@@ -6,8 +6,7 @@ import os
 from pathlib import Path
 import sys
 
-from pool.compare_ranges import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path
-from scripts.check_model_manifest import check_manifest
+from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
 
 DEFAULT_PROMPT = "The capital of France is"
 
@@ -25,7 +24,7 @@ def main() -> int:
     manifest_digest = check_manifest(args.manifest, args.gguf)
     manifest = json.loads(args.manifest.read_text())
     add_tinygrad_path(manifest["tinygrad_commit"])
-    from pool.coordinator import load_cpu_route
+    from pool.runtime import load_cpu_route
     from tinygrad.llm.gguf import gguf_parse
     from tinygrad.llm.tokenizer import SimpleTokenizer
 

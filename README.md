@@ -2,9 +2,19 @@
 
 Pool is a peer-to-peer inference project inspired by Petals. Volunteer workers host contiguous model-layer ranges; a local gateway routes inference across a selected pool.
 
+## Project layout
+
+- `src/pool/` contains the protocol, coordinator, worker transport, model loading, and local gateway.
+- `scripts/` contains developer commands and local stage demos.
+- `web/` contains the optional standalone dashboard served by the gateway.
+- `test/` contains deterministic regression tests; `manifests/` pins the model contract.
+- `examples/` contains client configuration examples; `roadmap/` is planning material excluded from Git.
+
+Run module commands from the repository root with `PYTHONPATH=src`; this keeps the source package out of the top-level project directory.
+
 ## Current implementation slice
 
-The development and first distributed-proof model is **SmolLM2 135M Instruct Q8_0**, a small GGUF checkpoint suitable for CPU bring-up. The file is about 145 MB. The probe defaults to the CPU backend, delegates to tinygrad's own benchmark, and uses a sibling `../tinygrad` checkout automatically when present. The expected tinygrad branch and exact commit are recorded in [`tinygrad.lock`](tinygrad.lock); the probe rejects a different source-checkout commit. This first proves local load, prefill, and decode; distributed proof will add layer splitting, worker processes, and a multi-machine route. Qwen3 0.6B is deferred until this path works and hardware is available.
+The development and first distributed-proof model is **SmolLM2 135M Instruct Q8_0**, a small GGUF checkpoint suitable for CPU bring-up. The file is about 145 MB. The probe defaults to the CPU backend, delegates to tinygrad's own benchmark, and uses a sibling `../tinygrad` checkout automatically when present. The expected tinygrad branch and exact commit are recorded in [`tinygrad.lock`](tinygrad.lock); the probe rejects a different source-checkout commit. Pool now has local stage splitting, worker processes, a local API, and a manually configured direct P2P route for two nodes. A real second-PC LAN run is still needed to validate the network path. Qwen3 0.6B is deferred until this path works and hardware is available.
 
 ```bash
 python3 scripts/probe_model.py
@@ -39,7 +49,7 @@ The [SmolLM2 manifest](manifests/smollm2-135m-instruct-q8_0.json) records the pi
 Both budgets include the shared tensor. The weight and KV figures are estimates; the loopback demo reports process memory after loading and after inference.
 
 ```bash
-python3 scripts/check_model_manifest.py /path/to/SmolLM2-135M-Instruct-Q8_0.gguf
+PYTHONPATH=src python3 -m pool.model verify /path/to/SmolLM2-135M-Instruct-Q8_0.gguf
 ```
 
 The checker verifies the versions, range coverage, and artifact. Its reported SHA-256 identifies the exact manifest file bytes.
@@ -49,11 +59,11 @@ The checker verifies the versions, range coverage, and artifact. Its reported SH
 From the repository root, run:
 
 ```bash
-python3 -u -m pool.demo_stage_protocol
+PYTHONPATH=src python3 -u -m scripts.demo_stage_protocol
 ```
 
 The demo uses the two SmolLM2 ranges with synthetic tensors. It prints each applied step, a retry after a simulated lost reply, rejected requests, and
-reservation cleanup. The [protocol types and fake worker](pool/stage_protocol.py) run in one process without loading weights.
+reservation cleanup. The [protocol types and fake worker](src/pool/protocol.py) run in one process without loading weights.
 
 A session binds the protocol version, manifest digest, range, worker instance, request ID, session ID, and route epoch. Step 0 prefills the prompt.
 Each following step decodes one token per sequence at the worker's last applied position. The most recent step retains its input and reply so the same
@@ -64,7 +74,7 @@ into that worker's clock.
 ## CPU range comparison
 
 ```bash
-python3 -u -m pool.compare_ranges /path/to/SmolLM2-135M-Instruct-Q8_0.gguf
+PYTHONPATH=src python3 -u -m pool.model compare /path/to/SmolLM2-135M-Instruct-Q8_0.gguf
 ```
 
 If the GGUF is in the default tinygrad download cache, the path can be omitted. The command verifies the file and tinygrad pin, runs the two ranges with
@@ -75,7 +85,7 @@ The printed weight sizes count packed GGUF tensors selected by each loader. Thes
 ## In-process inference
 
 ```bash
-python3 -u -m pool.demo_coordinator --prompt 'The capital of France is' --max-new-tokens 5
+PYTHONPATH=src python3 -u -m scripts.demo_coordinator --prompt 'The capital of France is' --max-new-tokens 5
 ```
 
 The coordinator sends prefill and decode steps to two local tinygrad workers through the stage protocol. Each stage prints its position, output shape, and
@@ -84,30 +94,121 @@ weights across sessions. Close a partially consumed `generate()` iterator to can
 
 ## Loopback worker demo
 
-Run `python3 -u -m pool.demo_loopback` to compare the in-process route with two spawned CPU workers over localhost TCP. The demo reports token IDs,
+Run `PYTHONPATH=src python3 -u -m scripts.demo_loopback` to compare the in-process route with two spawned CPU workers over localhost TCP. The demo reports token IDs,
 per-stage times, per-process RSS/high-water/PSS, and sampled aggregate PSS for the gateway and workers. It prints the manifest's Q8 weight size,
 FP16-equivalent estimate, and KV budget. PSS apportions shared pages across processes; runtime and temporary allocations remain included. Add
 `--verify-failures` to force a socket timeout and retry, cancel a timed-out call, exercise the one-connection backlog under concurrent health traffic,
 stop a worker during a request, and rerun on a replacement worker.
 
 Use `--shards N` to split the 30 transformer blocks into N contiguous worker ranges, up to one worker per block. For example,
-`python3 -u -m pool.demo_loopback --shards 30 --max-new-tokens 2 --prompt 'Hello'` starts 30 separate worker processes on this host and compares their
+`PYTHONPATH=src python3 -u -m scripts.demo_loopback --shards 30 --max-new-tokens 2 --prompt 'Hello'` starts 30 separate worker processes on this host and compares their
 greedy tokens with the two-range Stage 4 route. This checks process, protocol, and route fan-out; the workers still share one machine and loopback network.
 Use `--gpu-workers N` to place the first N ranges on tinygrad's `CUDA:PTX` backend while the remaining ranges stay on CPU. For example,
-`python3 -u -m pool.demo_loopback --shards 2 --gpu-workers 1 --max-new-tokens 2 --prompt 'Hello'` checks a one-GPU, one-CPU route against Stage 4.
+`PYTHONPATH=src python3 -u -m scripts.demo_loopback --shards 2 --gpu-workers 1 --max-new-tokens 2 --prompt 'Hello'` checks a one-GPU, one-CPU route against Stage 4.
 GPU status includes the detected card model and VRAM capacity; CPU status includes the host processor and logical thread count.
+
+## User-run Pool nodes and a two-PC route
+
+Each participating computer runs a native node process. A node verifies the pinned GGUF and manifest, loads one assigned contiguous model range, keeps that
+range's KV cache, and serves stage RPCs. The first node receives token IDs from the gateway and forwards hidden activations directly to the next node. Final
+logits return to the gateway through the peer route. The gateway coordinates sessions and samples tokens; it does not relay hidden activations between stages.
+
+### Prepare a clean second computer
+
+Clone Pool and the pinned tinygrad fork as sibling directories so the node can verify and load the exact tinygrad commit. The Pool repository is private, so
+the second computer must be authenticated to your GitHub account.
+
+```bash
+git clone https://github.com/tylerguest/distributed-inference.git
+git clone https://github.com/tylerguest/tinygrad.git
+git -C tinygrad checkout pool-smollm-tokenizer
+cd distributed-inference
+python3 -m venv .venv
+.venv/bin/pip install jinja2
+.venv/bin/python3 scripts/probe_model.py
+```
+
+The probe fetches and verifies the pinned SmolLM2 artifact into tinygrad's local model cache. Run it once on each computer before starting the node. It also
+checks that `../tinygrad` is at the pinned commit.
+
+For the current proof, **each computer needs the full pinned GGUF file on disk**, although each node loads only its assigned range into memory. P2P model-piece
+seeding and discovery are later roadmap work.
+
+First, run both node agents on one computer to verify the direct transport without TLS. The commands use separate local ports; run each in its own terminal:
+
+```bash
+PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 0 --host 127.0.0.1 --port 8765 --node-id node-a
+PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 1 --host 127.0.0.1 --port 8766 --node-id node-b
+```
+
+The node defaults to the pinned model cache. Pass `--gguf /path/to/model.gguf` when the verified artifact is elsewhere. Set `--device CUDA:PTX` on a node
+that should load its assigned range on the GPU.
+
+The static route maps each manifest range to one node. Copy [`examples/lan-route.json`](examples/lan-route.json), replace the sample addresses with the
+node IPs, and keep the range IDs and node IDs aligned with the node commands. For the same-computer check, change `node-b`'s route port to `8766`. On two
+different computers, both nodes can use port `8765`. Start the gateway on the computer where the chat client runs:
+
+```bash
+PYTHONPATH=src .venv/bin/python -u -m pool.gateway --host 127.0.0.1 --port 8001 --route-config examples/lan-route.json
+```
+
+Open `http://127.0.0.1:8001/`. The status page should identify the transport as `direct P2P nodes` and report each node's hardware. The gateway's HTTP API
+remains local to that computer. A request sends token IDs to the first range; the first node sends hidden activations directly to the next range; the final
+logits return along the peer chain. The catalog is not involved.
+
+For a second physical computer, bind each node to a reachable interface with `--host 0.0.0.0` and use its LAN address in the route file. **Non-loopback node
+links require mutual TLS.** Give each computer a CA-signed certificate whose IP subject alternative name matches its route address. For a trusted LAN
+development CA, generate a CA key and certificate on one trusted machine, then issue one leaf certificate per node IP:
+
+```bash
+mkdir -p .node-certs
+cd .node-certs
+openssl req -x509 -newkey rsa:3072 -nodes -keyout pool-ca.key -out pool-ca.crt -days 3650 \
+  -subj '/CN=Pool LAN Dev CA' -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign'
+openssl req -new -newkey rsa:2048 -nodes -keyout pc-a.key -out pc-a.csr -subj '/CN=pc-a'
+printf 'subjectAltName=IP:192.168.1.10\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > pc-a.ext
+openssl x509 -req -in pc-a.csr -CA pool-ca.crt -CAkey pool-ca.key -CAcreateserial -out pc-a.crt -days 365 -extfile pc-a.ext
+openssl req -new -newkey rsa:2048 -nodes -keyout pc-b.key -out pc-b.csr -subj '/CN=pc-b'
+printf 'subjectAltName=IP:192.168.1.11\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > pc-b.ext
+openssl x509 -req -in pc-b.csr -CA pool-ca.crt -CAkey pool-ca.key -CAcreateserial -out pc-b.crt -days 365 -extfile pc-b.ext
+cd ..
+```
+
+Copy `.node-certs/pool-ca.crt` to both computers, `.node-certs/pc-a.crt` and `.node-certs/pc-a.key` to PC A, and `.node-certs/pc-b.crt` and
+`.node-certs/pc-b.key` to PC B. Keep `.node-certs/pool-ca.key` on the trusted
+machine and each leaf private key with its owner. Start each node with `--tls-ca`, `--tls-cert`, and `--tls-key`; pass the same options and PC A's
+certificate to the gateway. With the sample addresses, the commands are:
+
+```bash
+# PC A
+PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 0 --host 0.0.0.0 --port 8765 --node-id node-a \
+  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/pc-a.crt --tls-key .node-certs/pc-a.key
+
+# PC B
+PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 1 --host 0.0.0.0 --port 8765 --node-id node-b \
+  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/pc-b.crt --tls-key .node-certs/pc-b.key
+
+# PC A, after both nodes report ready
+PYTHONPATH=src .venv/bin/python -u -m pool.gateway --host 127.0.0.1 --port 8001 --route-config examples/lan-route.json \
+  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/pc-a.crt --tls-key .node-certs/pc-a.key
+```
+
+Restrict the node port in the host firewall to the trusted LAN and issue the development CA only to computers you trust. The current proof has no automatic
+discovery, NAT traversal, weight seeding, or route repair. The node client retries an identical stage step once after an ambiguous network failure; if the
+peer remains unavailable, the request ends. It does not reconnect or replace a failed node automatically.
 
 ## OpenAI-compatible Pool gateway
 
 Start the local two-worker API with:
 
 ```bash
-python3 -u -m pool.gateway --host 127.0.0.1 --port 8001
+PYTHONPATH=src python3 -u -m pool.gateway --host 127.0.0.1 --port 8001
 ```
 
 Open the user dashboard at `http://127.0.0.1:8001/`. It shows the configured worker ranges, each worker's detected hardware, live process status and memory,
-recent stage timings, a VRAM contribution slider, and a chat panel that streams through the same API. `GET /api/status` supplies the local runtime details.
-The dashboard labels this accurately as a single-host proof; there is no catalog or public peer discovery behind it yet. Pass `--shards 30` to launch one
+recent stage or end-to-end route timing, a VRAM contribution slider, and a chat panel that streams through the same API. `GET /api/status` supplies runtime details.
+The dashboard labels the local worker route accurately; there is no central catalog or public peer discovery behind it yet. Pass `--shards 30` to launch one
 worker process per SmolLM2 block instead of the default two. Add `--gpu-workers 1` to run the first range on CUDA while the other 29 use CPU.
 The summary shows summed worker PSS and the applied Pool VRAM budget; its secondary label reports observed GPU use or estimated route use.
 Live budget headroom still accounts for GPU memory used by the desktop and other applications.
@@ -116,12 +217,15 @@ The dashboard budget control moves a contiguous prefix of blocks to one GPU work
 `--gpu-budget-mib N` sets the initial budget. The estimate includes half-precision weights, the configured KV cache, and runtime headroom, and keeps
 512 MiB of currently free VRAM reserved for the OS and other applications. If the running route already exceeds current free headroom, its present
 setting stays selectable so it can be kept or reduced. This is a conservative placement estimate, not a CUDA-enforced allocation quota.
-The [harness examples](examples/harnesses/README.md) include a verified Pi chat-only setup and an OpenCode configuration scaffold pending tool-call support.
+The [harness examples](examples/harnesses/README.md) include a verified Pi chat-only setup and an OpenCode configuration example. The gateway accepts
+OpenAI function definitions and tool-result messages, and translates declared calls wrapped as `<tool_call>{...}</tool_call>` into JSON and SSE
+`tool_calls` responses. It returns tool requests to the harness; the gateway never runs user tools. This API support does not make SmolLM2 tool-capable,
+so actual calls still depend on a model and chat template that emit the supported envelope.
 
 It serves `GET /v1/models`, non-streaming `POST /v1/chat/completions`, and streamed SSE chat completions. The model's GGUF chat template and tokenizer
-format messages before they enter the worker route. This first slice accepts text messages, greedy `temperature: 0`, and one active completion; unsupported
-sampling and tool parameters return structured errors. It caps request bodies at 1 MiB and returns HTTP 429 while the single route is busy. Jinja2 must be
-installed in the active virtual environment.
+format messages before they enter the worker route. This first slice accepts text and tool-result messages, function definitions, greedy `temperature: 0`,
+and one active completion; unsupported sampling parameters return structured errors. It caps request bodies at 1 MiB and returns HTTP 429 while the single
+route is busy. Jinja2 must be installed in the active virtual environment.
 
 Clients may send an `Idempotency-Key` of 1–128 visible ASCII characters. Reusing the key with the same JSON request replays the completed JSON or SSE
 response for up to ten minutes after its most recent use, subject to 128 entries and 8 MiB of cached response data. Reusing it with a different body
@@ -133,7 +237,7 @@ starting another generation. This cache is local, in-memory, and not a stream re
 Run the deterministic unit and local HTTP tests from the repository root with:
 
 ```bash
-.venv/bin/python -m unittest discover -s test -v
+PYTHONPATH=src .venv/bin/python -m unittest discover -s test -v
 .venv/bin/ruff check .
 ```
 

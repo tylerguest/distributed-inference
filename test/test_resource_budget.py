@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from pool.resource_budget import GPU_SAFETY_RESERVE_BYTES, MIB, available_gpu_budget, gpu_plan
+from pool.gateway import GPU_SAFETY_RESERVE_BYTES, MIB, available_gpu_budget, gpu_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 

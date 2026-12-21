@@ -1,0 +1,17 @@
+{
+  "manifest_digest": "fc0c5107460807f191acbac75c4883b6c232520c16fbf3cea5b0ea019154e72f",
+  "nodes": [
+    {
+      "range_id": "first",
+      "node_id": "node-a",
+      "host": "192.168.1.10",
+      "port": 8765
+    },
+    {
+      "range_id": "final",
+      "node_id": "node-b",
+      "host": "192.168.1.11",
+      "port": 8765
+    }
+  ]
+}

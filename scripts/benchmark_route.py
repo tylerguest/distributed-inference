@@ -86,29 +86,32 @@ def _single_device_benchmark(gguf: Path, manifest: dict[str, Any], digest: str, 
             "decode_route_tokens_per_second": summarize_rate([sample["decode_route_tokens_per_second"] for sample in measured
               if sample["decode_route_tokens_per_second"] is not None])}}
 
-def _stage_analysis(runs: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[float], list[float]]:
-  stages: dict[str, list[Any]] = defaultdict(list)
-  peer_residuals, gateway_residuals = [], []
+def _stage_analysis(runs: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, list[float]], dict[str, list[float]]]:
+  stages: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+  peer_residuals: dict[str, list[float]] = defaultdict(list)
+  gateway_residuals: dict[str, list[float]] = defaultdict(list)
   for run in runs:
     for event in run["events"]:
       timings = event.stage_timings
       for timing in timings:
-        stages[timing.range_id].append(timing)
+        stages[timing.range_id][event.operation].append(timing)
       if not timings:
         continue
       first = timings[0]
-      gateway_residuals.append(max(0.0, event.elapsed_ms - first.service_ms - first.downstream_rtt_ms))
+      gateway_residuals[event.operation].append(max(0.0, event.elapsed_ms - first.service_ms - first.downstream_rtt_ms))
       if len(timings) > 1:
         downstream = sum(timing.service_ms + timing.downstream_rtt_ms for timing in timings[1:])
-        peer_residuals.append(max(0.0, first.downstream_rtt_ms - downstream))
+        peer_residuals[event.operation].append(max(0.0, first.downstream_rtt_ms - downstream))
   report = {}
-  for range_id, timings in stages.items():
-    report[range_id] = {"samples": len(timings), "service_ms": summarize([timing.service_ms for timing in timings]),
-      "downstream_rtt_ms": summarize([timing.downstream_rtt_ms for timing in timings]),
-      "input_bytes_per_step": summarize([float(timing.input_bytes) for timing in timings]),
-      "output_bytes_per_step": summarize([float(timing.output_bytes) for timing in timings]),
-      "total_input_bytes": sum(timing.input_bytes for timing in timings),
-      "total_output_bytes": sum(timing.output_bytes for timing in timings)}
+  for range_id, operations in stages.items():
+    report[range_id] = {}
+    for operation, timings in operations.items():
+      report[range_id][operation] = {"samples": len(timings), "service_ms": summarize([timing.service_ms for timing in timings]),
+        "downstream_rtt_ms": summarize([timing.downstream_rtt_ms for timing in timings]),
+        "input_bytes_per_step": summarize([float(timing.input_bytes) for timing in timings]),
+        "output_bytes_per_step": summarize([float(timing.output_bytes) for timing in timings]),
+        "total_input_bytes": sum(timing.input_bytes for timing in timings),
+        "total_output_bytes": sum(timing.output_bytes for timing in timings)}
   return report, peer_residuals, gateway_residuals
 
 def _memory_snapshot(workers: tuple[Any, ...]) -> dict[str, Any]:
@@ -250,13 +253,16 @@ def _execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     print("per-stage measurements:")
     if not stage_report:
       print("  unavailable: route workers do not return stage timing metadata yet")
-    for range_id, values in stage_report.items():
-      timing = values["service_ms"]
-      print(f"  {range_id}: service p50={timing['p50']:.2f} ms p95={timing['p95']:.2f} ms "
-            f"input={values['total_input_bytes']:,} B output={values['total_output_bytes']:,} B "
-            f"(samples={values['samples']})")
-    _print_summary("estimated inter-node RPC residual (compute and protocol overhead remain included)", peer_residuals)
-    _print_summary("gateway-side RPC/sampling residual", gateway_residuals)
+    for range_id, operations in stage_report.items():
+      for operation, values in operations.items():
+        timing = values["service_ms"]
+        print(f"  {range_id} {operation}: service p50={timing['p50']:.2f} ms p95={timing['p95']:.2f} ms "
+              f"input={values['total_input_bytes']:,} B output={values['total_output_bytes']:,} B "
+              f"(samples={values['samples']})")
+    for operation in ("prefill", "decode"):
+      _print_summary(f"estimated {operation} inter-node RPC residual (compute and protocol overhead included)",
+                     peer_residuals.get(operation, []))
+      _print_summary(f"estimated {operation} gateway RPC/sampling residual", gateway_residuals.get(operation, []))
     print("memory snapshots (outside timed runs):")
     after_memory = _memory_snapshot(workers)
     for worker in workers:
@@ -303,8 +309,9 @@ def _execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
       "summary": {"wall_ms": summarize(wall_values), "first_token_ms": summarize(first_values),
         "tokens_per_second": summarize_rate(tps_values), "decode_route_tokens_per_second": summarize_rate(decode_values),
         "nonstep_overhead_ms": summarize(overhead_values)}, "stage_timings": stage_report,
-      "estimated_inter_node_rpc_residual_ms": summarize(peer_residuals),
-      "gateway_rpc_sampling_residual_ms": summarize(gateway_residuals), "memory_before": before_memory,
+      "estimated_inter_node_rpc_residual_ms": {operation: summarize(values) for operation, values in peer_residuals.items()},
+      "gateway_rpc_sampling_residual_ms": {operation: summarize(values) for operation, values in gateway_residuals.items()},
+      "memory_before": before_memory,
       "memory_after": after_memory, "single_device_reference": local_reference, "speed_ratios": comparisons}
     if args.json_output:
       args.json_output.parent.mkdir(parents=True, exist_ok=True)

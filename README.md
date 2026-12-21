@@ -159,7 +159,8 @@ certificate setup are not needed. The current proof still has no automatic peer 
 
 ### Benchmark a live two-node route
 
-Use the route benchmark to separate first-token latency, steady decode throughput, session/coordinator overhead, worker service time, and payload volume.
+Use the route benchmark to separate first-token latency, steady decode throughput, session/coordinator overhead, prefill/decode worker service time,
+and payload volume.
 It uses the active `.node-certs/lan-route.json`, formats the prompt with the same GGUF chat template as the gateway, and ignores EOS so each sample
 generates the requested number of tokens:
 

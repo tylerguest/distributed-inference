@@ -472,6 +472,9 @@ class PoolGateway:
     worker_gpu_vram = 0
     pool_gpu_vram_samples: list[int | None] = []
     pool_gpu_capacities: dict[str, int] = {}
+    pool_gpu_contribution_bytes = 0
+    pool_gpu_contribution_set_count = 0
+    pool_gpu_contribution_unset_count = 0
     for worker in route.workers:
       spec = worker.spec
       process = getattr(worker, "_process", None)
@@ -482,6 +485,13 @@ class PoolGateway:
       device = getattr(worker, "device", "CPU")
       if device != "unknown":
         devices.add(device)
+      gpu_contribution_bytes = getattr(worker, "gpu_contribution_bytes", None)
+      if loaded and device.split(":", 1)[0].upper() == "CUDA":
+        if gpu_contribution_bytes is None:
+          pool_gpu_contribution_unset_count += 1
+        else:
+          pool_gpu_contribution_bytes += gpu_contribution_bytes
+          pool_gpu_contribution_set_count += 1
       memory = None
       if loaded and callable(getattr(worker, "memory_usage", None)):
         try:
@@ -507,6 +517,7 @@ class PoolGateway:
         "endpoint": None if endpoint is None else {"host": endpoint.host, "port": endpoint.port},
         "start_block": spec.start_block, "end_block": spec.end_block,
         "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
+        "gpu_contribution_bytes": gpu_contribution_bytes,
         "hardware": getattr(worker, "hardware", {"label": device}),
         "status": "busy" if loaded and active_requests else
         "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
@@ -531,7 +542,10 @@ class PoolGateway:
       "max_context": route.max_context, "active_requests": active_requests, "worker_count": len(workers),
       "workers": workers, "gpus": gpus, "pool_gpu_worker_count": len(pool_gpu_vram_samples),
       "pool_gpu_vram_bytes": None if any(value is None for value in pool_gpu_vram_samples) else sum(pool_gpu_vram_samples),
-      "pool_gpu_capacity_bytes": sum(pool_gpu_capacities.values()), "contribution": contribution}
+      "pool_gpu_capacity_bytes": sum(pool_gpu_capacities.values()),
+      "pool_gpu_contribution_bytes": pool_gpu_contribution_bytes,
+      "pool_gpu_contribution_set_count": pool_gpu_contribution_set_count,
+      "pool_gpu_contribution_unset_count": pool_gpu_contribution_unset_count, "contribution": contribution}
 
   def claim_idempotency(self, key: str | None, fingerprint: str) -> Any:
     if key is None:

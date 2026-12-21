@@ -130,6 +130,13 @@ loads only its assigned range. On a computer with a working NVIDIA driver, add `
 ```
 
 The shortcut checks for `nvidia-smi` first. For another tinygrad backend, pass its name with `--device`, such as `--device CUDA:PTX`.
+To declare how much VRAM this node contributes to the pool total, set the amount at startup:
+
+```bash
+./scripts/start_node.sh 1 --gpu --gpu-contribution-mib 1024
+```
+
+The dashboard sums these declared contributions. It reports actual worker VRAM use separately in each node card.
 
 On the gateway computer, start range 0 in one terminal. This example uses its NVIDIA GPU; omit `--gpu` to run on CPU:
 

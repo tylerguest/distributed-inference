@@ -2,8 +2,8 @@
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
-  echo "Usage: $0 <range-index> [--gpu | --device DEVICE] [node options]" >&2
-  echo "Example: $0 1 --gpu" >&2
+  echo "Usage: $0 <range-index> [--gpu [--gpu-contribution-mib MIB] | --device DEVICE] [node options]" >&2
+  echo "Example: $0 1 --gpu --gpu-contribution-mib 1024" >&2
   exit 2
 fi
 

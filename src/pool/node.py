@@ -161,12 +161,15 @@ class NodeServer:
   def __init__(self, address: tuple[str, int], worker: StageWorker, node_id: str | None = None, device: str = "CPU",
                hardware: dict[str, Any] | None = None, server_context: ssl.SSLContext | None = None,
                client_context: ssl.SSLContext | None = None, timeout: float = DEFAULT_TIMEOUT,
-               allow_insecure_lan: bool = False):
+               allow_insecure_lan: bool = False, gpu_contribution_bytes: int | None = None):
     host, port = address
     if not host or type(port) is not int or not 0 <= port < 65536 or timeout <= 0:
       raise ValueError("node server needs a host, valid port, and positive timeout")
+    if gpu_contribution_bytes is not None and (type(gpu_contribution_bytes) is not int or gpu_contribution_bytes < 0):
+      raise ValueError("GPU contribution must be a nonnegative byte count")
     _check_tls(host, server_context, "server", allow_insecure_lan)
     self.worker, self.device, self.hardware = worker, device, hardware or worker_hardware(device)
+    self.gpu_contribution_bytes = gpu_contribution_bytes
     self.node_id = node_id or uuid4().hex
     if not self.node_id:
       raise ValueError("node ID must be nonempty")
@@ -223,7 +226,8 @@ class NodeServer:
       operation = request.get("op")
       if operation == "health":
         self._respond(connection, {"health": asdict(self.worker.health()), "node_id": self.node_id,
-                                   "spec": asdict(self.worker.spec), "device": self.device, "hardware": self.hardware})
+                                   "spec": asdict(self.worker.spec), "device": self.device, "hardware": self.hardware,
+                                   "gpu_contribution_bytes": self.gpu_contribution_bytes})
         return
       if operation == "open":
         opened = _decode_open(request["opened"])
@@ -372,6 +376,7 @@ class NodeClient:
     self.spec, self.endpoint, self.tls_context, self.timeout = spec, endpoint, tls_context, timeout
     self.allow_insecure_lan = allow_insecure_lan
     self.node_id, self.device, self.hardware = endpoint.node_id, "unknown", {}
+    self.gpu_contribution_bytes: int | None = None
     self._open_lock = Lock()
     self._opened: dict[SessionRef, tuple[OpenSession, dict[str, Any], bool | None]] = {}
 
@@ -398,7 +403,11 @@ class NodeClient:
       raise StageError("WRONG_STAGE", "remote node serves a different model manifest or block range")
     if not isinstance(response.get("hardware"), dict) or not isinstance(response.get("device"), str):
       raise StageError("INVALID_HEALTH", "remote node did not report hardware and device information")
+    gpu_contribution_bytes = response.get("gpu_contribution_bytes")
+    if gpu_contribution_bytes is not None and (type(gpu_contribution_bytes) is not int or gpu_contribution_bytes < 0):
+      raise StageError("INVALID_HEALTH", "remote node reported an invalid GPU contribution")
     self.node_id, self.device, self.hardware = response["node_id"], response["device"], response["hardware"]
+    self.gpu_contribution_bytes = gpu_contribution_bytes
     return WorkerHealth(**response["health"])
 
   def open_session(self, opened: OpenSession) -> bool:
@@ -472,6 +481,11 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
   if args.allow_insecure_lan and args.tls_ca:
     parser.error("--allow-insecure-lan cannot be combined with TLS")
   try:
+    if args.gpu_contribution_mib is not None:
+      if args.gpu_contribution_mib < 1:
+        parser.error("--gpu-contribution-mib must be positive when set")
+      if not args.device.upper().startswith("CUDA"):
+        parser.error("--gpu-contribution-mib requires a CUDA device")
     os.environ["DEV"] = args.device
     from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
 
@@ -487,13 +501,21 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not 0 <= args.range_index < len(specs):
       raise ValueError(f"range index must be between 0 and {len(specs) - 1}")
     spec = specs[args.range_index]
+    gpu_contribution_bytes = None
+    if args.gpu_contribution_mib is not None:
+      hardware = worker_hardware(args.device)
+      capacity = hardware.get("capacity_bytes")
+      gpu_contribution_bytes = args.gpu_contribution_mib * 1024 ** 2
+      if type(capacity) is int and gpu_contribution_bytes > capacity:
+        parser.error(f"--gpu-contribution-mib exceeds the {capacity // 1024 ** 2} MiB capacity of this GPU")
     model = load_range(model_path, spec.start_block, spec.end_block, spec.max_context, Device.DEFAULT)
     worker = _stage_worker(model, spec)
     local_server_context = server_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     local_client_context = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     node = NodeServer((args.host, args.port), worker, node_id=args.node_id, device=args.device,
                       hardware=worker_hardware(args.device), server_context=local_server_context,
-                      client_context=local_client_context, allow_insecure_lan=args.allow_insecure_lan)
+                      client_context=local_client_context, allow_insecure_lan=args.allow_insecure_lan,
+                      gpu_contribution_bytes=gpu_contribution_bytes)
     print(f"Pool node {node.node_id} serving {spec.address.range_id} ({spec.start_block}:{spec.end_block}) "
           f"at {node.address[0]}:{node.address[1]} on {args.device}", flush=True)
     try:
@@ -518,6 +540,7 @@ def main() -> int:
   serve.add_argument("--port", type=int, default=DEFAULT_PORT, help="listen port")
   serve.add_argument("--node-id", default=None, help="stable node identity; defaults to a random ID for this process")
   serve.add_argument("--device", default="CPU", help="tinygrad device, such as CPU or CUDA:PTX")
+  serve.add_argument("--gpu-contribution-mib", type=int, help="declare the VRAM this node contributes, in MiB")
   serve.add_argument("--tls-ca", type=Path, help="CA certificate used to authenticate peers")
   serve.add_argument("--tls-cert", type=Path, help="this node's TLS certificate")
   serve.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")

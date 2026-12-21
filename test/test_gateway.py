@@ -95,6 +95,7 @@ class FakeNodeStatusWorker:
   def __init__(self, health_error=None, memory_error=None, entered=None, release=None):
     self.spec = StageSpec(StageAddress(1, "manifest", "remote-range"), 0, 30, "tokens", "logits", 576, 49152, 1024, 0,
                           "float32")
+    self.gpu_contribution_bytes = None
     self.health_error, self.memory_error = health_error, memory_error
     self.entered, self.release = entered, release
 
@@ -251,6 +252,21 @@ class TestPoolGatewayRemoteStatus(unittest.TestCase):
     self.assertFalse(status["contribution"]["enabled"])
     self.assertEqual(status["contribution"]["max_budget_bytes"], 0)
 
+  def test_static_node_route_sums_user_declared_gpu_budgets(self):
+    first, final = FakeNodeStatusWorker(), FakeNodeStatusWorker()
+    for worker in (first, final):
+      worker.device = "CUDA:PTX"
+      worker.hardware = {"kind": "GPU", "name": "Test GPU", "device_id": "gpu-remote", "capacity_bytes": 4 * 1024 ** 3}
+    first.gpu_contribution_bytes = 768 * MIB
+    route = FakeRoute()
+    route.workers = [first, final]
+    service = PoolGateway("test-model", FakeTokenizer(), FakeTemplate(), route)
+    with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
+      status = service.status()
+    self.assertEqual(status["pool_gpu_contribution_bytes"], 768 * MIB)
+    self.assertEqual(status["pool_gpu_contribution_set_count"], 1)
+    self.assertEqual(status["pool_gpu_contribution_unset_count"], 1)
+
   def test_memory_rpc_failure_keeps_healthy_worker_online(self):
     service = self.make_service(FakeNodeStatusWorker(memory_error=TimeoutError("memory RPC timed out")))
     with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
@@ -321,7 +337,7 @@ class TestPoolGatewayHTTP(unittest.TestCase):
       page = response.read().decode()
     self.assertIn("Pool", page)
     self.assertIn("VRAM contribution", page)
-    self.assertIn("data.pool_gpu_capacity_bytes", page)
+    self.assertIn("data.pool_gpu_contribution_bytes", page)
     self.assertIn('data.transport === "direct P2P nodes"', page)
     self.assertIn("`${location.origin}/v1`", page)
 

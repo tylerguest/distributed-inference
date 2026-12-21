@@ -761,7 +761,7 @@
             <section class="panel" aria-labelledby="contributionHeading">
               <div class="panel-head">
                 <div><h2 id="contributionHeading">VRAM contribution</h2>
-                  <p>Set the maximum VRAM this Pool can use on your GPU.</p>
+                  <p id="contributionDescription">Set the maximum VRAM this Pool can use on your GPU.</p>
                 </div>
                 <span class="badge" id="contributionBadge">Checking</span>
               </div>
@@ -915,6 +915,11 @@
     function updateBudgetPreview() {
       const contribution = state.status?.contribution;
       if (!contribution) return;
+      if (state.status?.transport === "direct P2P nodes") {
+        el("budgetValue").textContent = "Per node";
+        el("budgetPlan").textContent = "Each GPU node reports its contribution using --gpu-contribution-mib at startup.";
+        return;
+      }
       const budget = Number(el("vramBudget").value);
       const base = contribution.base_bytes || 0;
       const perBlock = contribution.per_block_bytes || 1;
@@ -938,8 +943,12 @@
     function renderContribution(data) {
       const contribution = data.contribution || {};
       const slider = el("vramBudget");
+      const directNodeRoute = data.transport === "direct P2P nodes";
       const maximum = Math.floor((contribution.max_budget_bytes || 0) / MIB);
       const selected = Math.ceil((contribution.budget_bytes || 0) / MIB);
+      el("contributionDescription").textContent = directNodeRoute ?
+        "GPU workers declare their contribution amount when each node starts." :
+        "Set the maximum VRAM this Pool can use on your GPU.";
       slider.max = String(maximum);
       if (state.budgetDraft === null) slider.value = String(Math.min(selected, maximum));
       slider.disabled = !contribution.enabled || maximum === 0 || state.configuringBudget || data.active_requests > 0;
@@ -950,7 +959,8 @@
       el("contributionBadge").textContent = state.configuringBudget ? "Applying" : busy ? "Wait for idle" : "Local only";
       el("contributionBadge").className = `badge ${busy ? "busy" : ""}`;
       el("budgetStatus").textContent = state.configuringBudget ? "Rebuilding worker route…" :
-        data.active_requests ? "Finish the active request first" : contribution.current_exceeds_available ?
+        directNodeRoute ? "Set each amount on its node" : data.active_requests ? "Finish the active request first" :
+        contribution.current_exceeds_available ?
           "Current route is loaded; available headroom is lower" : "Current route stays active until applied";
       updateBudgetPreview();
     }
@@ -1033,6 +1043,10 @@
           const vram = document.createElement("span");
           vram.innerHTML = `VRAM <b>${formatBytes(worker.memory?.gpu_vram_bytes)}</b>`;
           memory.append(vram);
+          const budget = document.createElement("span");
+          budget.innerHTML = `Pool contribution <b>${worker.gpu_contribution_bytes === null ||
+            worker.gpu_contribution_bytes === undefined ? "not set" : formatPoolVram(worker.gpu_contribution_bytes)}</b>`;
+          memory.append(budget);
         }
         const activity = document.createElement("span");
         activity.className = "stage-activity";
@@ -1059,25 +1073,23 @@
       el("coverageValue").textContent = `${complete ? lastBlock : 0} / ${data.block_count}`;
       el("memoryValue").textContent = formatBytes(pss);
       const contribution = data.contribution || {};
-      const poolGpuVram = data.pool_gpu_vram_bytes;
-      const poolGpuCapacity = data.pool_gpu_capacity_bytes || 0;
-      const poolGpuWorkers = data.pool_gpu_worker_count || 0;
+      const poolGpuWorkers = data.workers.filter((worker) => worker.status !== "offline" &&
+        worker.device.split(":", 1)[0].toUpperCase() === "CUDA").length;
       const poolGpuBudget = contribution.budget_bytes || 0;
-      const poolGpuEstimate = contribution.estimated_bytes || 0;
       const gpuBlocks = contribution.gpu_blocks || 0;
-      const poolGpuObserved = poolGpuVram !== null && poolGpuVram !== undefined;
       const workerCount = poolGpuWorkers || (gpuBlocks ? 1 : 0);
       const workerText = `${workerCount} GPU worker${workerCount === 1 ? "" : "s"}`;
-      const poolGpuUse = poolGpuObserved ? formatPoolVram(poolGpuVram) : formatPoolVram(poolGpuEstimate);
       if (data.transport === "direct P2P nodes") {
-        el("vramValue").textContent = formatPoolVram(poolGpuCapacity);
-        el("vramLabel").textContent = poolGpuCapacity ?
-          `${workerText} · ${poolGpuObserved ? `${formatPoolVram(poolGpuVram)} in use` : "usage unavailable"}` :
-          poolGpuWorkers ? `${workerText} · capacity unavailable` : "No GPU workers in this Pool";
+        const poolGpuContribution = data.pool_gpu_contribution_bytes || 0;
+        const setCount = data.pool_gpu_contribution_set_count || 0;
+        const unsetCount = data.pool_gpu_contribution_unset_count || 0;
+        el("vramValue").textContent = formatPoolVram(poolGpuContribution);
+        el("vramLabel").textContent = unsetCount ? `${setCount} of ${poolGpuWorkers} GPU node budgets set` :
+          setCount ? `${workerText} · configured contribution` : `${poolGpuWorkers} GPU node budgets not set`;
       } else {
         el("vramValue").textContent = formatPoolVram(poolGpuBudget);
         el("vramLabel").textContent = gpuBlocks ?
-          `${workerText} · ${poolGpuUse} ${poolGpuObserved ? "observed" : "estimated"} use` :
+          `${workerText} · configured contribution` :
           poolGpuBudget ? "Budget set · route currently CPU-only" : "No GPU contribution in this Pool";
       }
       el("requestState").textContent = data.active_requests ? "Active" : "Idle";

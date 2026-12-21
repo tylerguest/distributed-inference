@@ -36,7 +36,8 @@ class TestNodeClientServer(unittest.TestCase):
   def setUp(self):
     self.spec = StageSpec(StageAddress(1, "manifest", "range-00"), 0, 1, "tokens", "logits", 2, 8, 8, 4, "float32")
     self.worker = self.make_worker(self.spec, "single")
-    self.server = self.start_node(self.worker, "single-node", self.spec, {"kind": "CPU", "name": "loopback"})
+    hardware = {"kind": "GPU", "name": "Test GPU", "capacity_bytes": 4 * 1024 ** 3}
+    self.server = self.start_node(self.worker, "single-node", self.spec, hardware, 768 * 1024 ** 2, "CUDA:PTX")
     self.client = NodeClient(self.spec, self.server.endpoint)
 
   def tearDown(self):
@@ -57,8 +58,9 @@ class TestNodeClientServer(unittest.TestCase):
     return worker
 
   @staticmethod
-  def start_node(worker, node_id, spec, hardware=None):
-    server = NodeServer(("127.0.0.1", 0), worker, node_id=node_id, device="CPU", hardware=hardware)
+  def start_node(worker, node_id, spec, hardware=None, gpu_contribution_bytes=None, device="CPU"):
+    server = NodeServer(("127.0.0.1", 0), worker, node_id=node_id, device=device, hardware=hardware,
+                        gpu_contribution_bytes=gpu_contribution_bytes)
     server.start()
     return server
 
@@ -66,8 +68,9 @@ class TestNodeClientServer(unittest.TestCase):
     health = self.client.health()
     self.assertEqual(self.client.node_id, "single-node")
     self.assertEqual(self.client.spec, self.spec)
-    self.assertEqual(self.client.device, "CPU")
-    self.assertEqual(self.client.hardware, {"kind": "CPU", "name": "loopback"})
+    self.assertEqual(self.client.device, "CUDA:PTX")
+    self.assertEqual(self.client.hardware, {"kind": "GPU", "name": "Test GPU", "capacity_bytes": 4 * 1024 ** 3})
+    self.assertEqual(self.client.gpu_contribution_bytes, 768 * 1024 ** 2)
     self.assertTrue(health.loaded)
     self.assertEqual(health.worker_instance, self.worker.health().worker_instance)
 

@@ -31,6 +31,7 @@ MAX_CHAIN_HOPS = 128
 DEFAULT_TIMEOUT = 30.0
 STATUS_TIMEOUT = 2.0
 CONFIGURATION_TIMEOUT = 120.0
+DEVICE_STATUS_CACHE_NS = 1_000_000_000
 GPU_SAFETY_RESERVE_BYTES = 512 * 1024 ** 2
 
 def client_context(cert: Path, key: Path, ca: Path) -> ssl.SSLContext:
@@ -240,6 +241,9 @@ class NodeServer:
     self.gpu_contribution_bytes = gpu_contribution_bytes
     self.worker_factory = worker_factory
     self.configuration_callback = configuration_callback
+    self._device_status_lock = Lock()
+    self._device_status_cache: list[dict[str, Any]] = []
+    self._device_status_at_ns = 0
     self._worker_lock = Lock()
     self.device_options = device_options or self._default_device_options()
     self.node_id = node_id or uuid4().hex
@@ -316,20 +320,29 @@ class NodeServer:
     return tuple(options)
 
   def _device_status(self) -> list[dict[str, Any]]:
-    processes, gpus = nvidia_memory_usage()
-    worker_pid = getattr(self.worker, "pid", os.getpid())
-    current_vram = processes.get(worker_pid, 0)
-    status = []
-    for option in self.device_options:
-      device = option["device"]
-      hardware = option["hardware"]
-      gpu = next((item for item in gpus if item["device_id"] == hardware.get("device_id")), None)
-      same_device = device == self.device
-      max_bytes = 0 if gpu is None else max(0, int(gpu["free_bytes"]) + (current_vram if same_device else 0) -
-                                              GPU_SAFETY_RESERVE_BYTES)
-      status.append({**option, "max_contribution_bytes": max_bytes,
-                     "current_vram_bytes": current_vram if same_device else 0})
-    return status
+    with self._device_status_lock:
+      now_ns = monotonic_ns()
+      if now_ns - self._device_status_at_ns < DEVICE_STATUS_CACHE_NS:
+        return [dict(option) for option in self._device_status_cache]
+      processes, gpus = nvidia_memory_usage()
+      worker_pid = getattr(self.worker, "pid", os.getpid())
+      current_vram = processes.get(worker_pid, 0)
+      status = []
+      for option in self.device_options:
+        device = option["device"]
+        hardware = option["hardware"]
+        gpu = next((item for item in gpus if item["device_id"] == hardware.get("device_id")), None)
+        same_device = device == self.device
+        max_bytes = 0 if gpu is None else max(0, int(gpu["free_bytes"]) + (current_vram if same_device else 0) -
+                                                GPU_SAFETY_RESERVE_BYTES)
+        status.append({**option, "max_contribution_bytes": max_bytes,
+                       "current_vram_bytes": current_vram if same_device else 0})
+      self._device_status_cache, self._device_status_at_ns = status, now_ns
+      return [dict(option) for option in status]
+
+  def _invalidate_device_status(self) -> None:
+    with self._device_status_lock:
+      self._device_status_at_ns = 0
 
   def _configure(self, device: str, budget_bytes: int) -> dict[str, Any]:
     if self.worker_factory is None:
@@ -391,6 +404,7 @@ class NodeServer:
       self.worker, self.device = next_worker, device
       self.hardware = next_worker.hardware
       self.gpu_contribution_bytes = budget_bytes if is_gpu else None
+      self._invalidate_device_status()
       self._persist_configuration()
       return {"device": self.device, "hardware": self.hardware,
               "gpu_contribution_bytes": self.gpu_contribution_bytes}
@@ -412,11 +426,19 @@ class NodeServer:
         connection.settimeout(max(self.timeout, CONFIGURATION_TIMEOUT))
       if operation == "health":
         with self._worker_lock:
-          self._respond(connection, {"health": asdict(self.worker.health()), "node_id": self.node_id,
-                                     "spec": asdict(self.worker.spec), "device": self.device, "hardware": self.hardware,
-                                     "gpu_contribution_bytes": self.gpu_contribution_bytes,
-                                     "device_options": self._device_status(),
-                                     "supports_configuration": self.worker_factory is not None})
+          worker, device, hardware = self.worker, self.device, self.hardware
+          health, node_id, spec = asdict(worker.health()), self.node_id, asdict(worker.spec)
+          budget, supports_configuration = self.gpu_contribution_bytes, self.worker_factory is not None
+        self._respond(connection, {"health": health, "node_id": node_id, "spec": spec, "device": device,
+                                   "hardware": hardware, "gpu_contribution_bytes": budget,
+                                   "device_options": self._device_status(),
+                                   "supports_configuration": supports_configuration,
+                                   "session_health_supported": True})
+        return True
+      if operation == "session-health":
+        with self._worker_lock:
+          health, node_id, spec = asdict(self.worker.health()), self.node_id, asdict(self.worker.spec)
+        self._respond(connection, {"health": health, "node_id": node_id, "spec": spec})
         return True
       if operation == "configure":
         configured = self._configure(request.get("device"), request.get("gpu_contribution_bytes"))
@@ -592,6 +614,7 @@ class NodeClient:
     self.gpu_contribution_bytes: int | None = None
     self.device_options: list[dict[str, Any]] = []
     self.supports_configuration = False
+    self._session_health_available: bool | None = None
     self._open_lock = Lock()
     self._opened: dict[SessionRef, tuple[OpenSession, dict[str, Any], bool | None]] = {}
     self._session_lock = Lock()
@@ -653,7 +676,29 @@ class NodeClient:
       raise StageError("INVALID_HEALTH", "remote node reported invalid device options")
     self.device_options = options
     self.supports_configuration = response.get("supports_configuration") is True
+    self._session_health_available = response.get("session_health_supported") is True
     return WorkerHealth(**response["health"])
+
+  def session_instance(self) -> str:
+    if self._session_health_available is False:
+      return self.health().worker_instance
+    try:
+      response, _ = self._rpc({"op": "session-health"}, timeout=min(self.timeout, STATUS_TIMEOUT))
+    except StageError as error:
+      if error.code != "UNKNOWN_OPERATION":
+        raise
+      self._session_health_available = False
+      return self.health().worker_instance
+    if response.get("node_id") != self.endpoint.node_id:
+      raise StageError("WRONG_NODE", f"expected node {self.endpoint.node_id}, received {response.get('node_id')}")
+    if _spec(response["spec"]) != self.spec:
+      raise StageError("WRONG_STAGE", "remote node serves a different model manifest or block range")
+    health = response.get("health", {})
+    worker_instance = health.get("worker_instance") if isinstance(health, dict) else None
+    if not isinstance(worker_instance, str) or not worker_instance:
+      raise StageError("INVALID_HEALTH", "remote node did not report its worker instance")
+    self._session_health_available = True
+    return worker_instance
 
   def configure(self, device: str, gpu_contribution_bytes: int) -> dict[str, Any]:
     if not self.supports_configuration:

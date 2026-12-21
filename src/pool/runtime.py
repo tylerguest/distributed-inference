@@ -225,7 +225,11 @@ class InProcessCoordinator:
 
     deadline = monotonic_ns() + 240_000_000_000
     request_id, session_id = request_id or uuid4().hex, uuid4().hex
-    refs = [SessionRef(worker.spec.address, worker.health().worker_instance, request_id, session_id, 0) for worker in self.workers]
+    refs = []
+    for worker in self.workers:
+      session_instance = getattr(worker, "session_instance", None)
+      instance = session_instance() if callable(session_instance) else worker.health().worker_instance
+      refs.append(SessionRef(worker.spec.address, instance, request_id, session_id, 0))
     route = [(worker, OpenSession(ref, 1, context, deadline)) for worker, ref in zip(self.workers, refs)]
     history = list(token_ids)
     position = 0

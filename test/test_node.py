@@ -3,7 +3,7 @@ import socket
 import unittest
 from pathlib import Path
 from struct import pack, unpack
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 from time import monotonic, monotonic_ns, sleep
 from unittest.mock import patch
 
@@ -82,6 +82,47 @@ class TestNodeClientServer(unittest.TestCase):
     self.assertEqual(self.worker.health().active_sessions, 1)
     self.client.close_session(ref)
     self.assertEqual(self.worker.health().active_sessions, 0)
+
+  def test_session_identity_probe_skips_expensive_gpu_status_discovery(self):
+    expected = self.worker.health().worker_instance
+    with patch("pool.node.nvidia_memory_usage", side_effect=AssertionError("GPU status should not be read")):
+      self.assertEqual(self.client.session_instance(), expected)
+
+  def test_session_identity_probe_falls_back_for_an_older_node(self):
+    health = self.worker.health()
+    with patch.object(self.client, "_rpc", side_effect=StageError("UNKNOWN_OPERATION", "unsupported")), \
+        patch.object(self.client, "health", return_value=health) as full_health:
+      self.assertEqual(self.client.session_instance(), health.worker_instance)
+      self.assertEqual(self.client.session_instance(), health.worker_instance)
+    self.assertEqual(full_health.call_count, 2)
+
+  def test_dashboard_gpu_status_is_cached_briefly(self):
+    with patch("pool.node.nvidia_memory_usage", return_value=({}, [])) as gpu_status:
+      self.client.health()
+      self.client.health()
+    gpu_status.assert_called_once()
+
+  def test_dashboard_gpu_status_does_not_hold_the_worker_lock(self):
+    status_started, finish_status = Event(), Event()
+
+    def slow_gpu_status():
+      status_started.set()
+      finish_status.wait(2)
+      return {}, []
+
+    result = []
+    with patch("pool.node.nvidia_memory_usage", side_effect=slow_gpu_status):
+      thread = Thread(target=lambda: result.append(self.client.health()), daemon=True)
+      thread.start()
+      self.assertTrue(status_started.wait(1))
+      acquired = self.server._worker_lock.acquire(timeout=0.1)
+      if acquired:
+        self.server._worker_lock.release()
+      finish_status.set()
+      thread.join(timeout=2)
+    self.assertTrue(acquired)
+    self.assertFalse(thread.is_alive())
+    self.assertEqual(len(result), 1)
 
   def test_dashboard_configuration_can_switch_node_hardware_and_budget(self):
     hardware = {"kind": "GPU", "name": "Test GPU", "device_id": "gpu-0", "capacity_bytes": 4 * 1024 ** 3}
@@ -388,7 +429,8 @@ class TestPeerForwarding(unittest.TestCase):
 
     coordinator = InProcessCoordinator(self.clients)
     stages = []
-    tokens = list(coordinator.generate((2, 3), 2, on_event=stages.append, request_id="coordinator-request"))
+    with patch("pool.node.nvidia_memory_usage", side_effect=AssertionError("route setup queried dashboard GPU status")):
+      tokens = list(coordinator.generate((2, 3), 2, on_event=stages.append, request_id="coordinator-request"))
 
     self.assertEqual(tokens, [7, 7])
     self.assertEqual(

@@ -88,6 +88,7 @@ class FakeGPUWorker:
 class FakeNodeStatusWorker:
   is_node = True
   node_id = "node-b"
+  endpoint = SimpleNamespace(host="192.168.4.37", port=8765)
   device = "unknown"
   hardware = {"kind": "CPU", "name": "Test CPU"}
 
@@ -240,6 +241,7 @@ class TestPoolGatewayRemoteStatus(unittest.TestCase):
     with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
       status = service.status()
     self.assertEqual(status["workers"][0]["node_id"], "node-b")
+    self.assertEqual(status["workers"][0]["endpoint"], {"host": "192.168.4.37", "port": 8765})
 
   def test_static_node_route_does_not_advertise_gateway_vram_budget(self):
     service = self.make_service(FakeNodeStatusWorker())

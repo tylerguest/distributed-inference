@@ -796,8 +796,7 @@
                 <div class="route-list" id="routeList"><div class="route-empty">Loading worker ranges…</div></div>
                 <div class="route-foot">
                   <span aria-hidden="true">ⓘ</span>
-                  <span><b>What this proves:</b> model blocks execute across separate worker processes on one host. It does not
-                    represent a public pool or a multi-machine network.</span>
+                  <span id="routeScope">The route has not reported its node addresses yet.</span>
                 </div>
               </div>
             </section>
@@ -1009,7 +1008,9 @@
         name.textContent = worker.node_id ? `Node ${nodeSuffix.toUpperCase()}` : `Worker ${worker.id}`;
         if (worker.node_id) name.title = worker.node_id;
         const range = document.createElement("small");
-        range.textContent = `${worker.id} · ${rangeText(worker)}`;
+        const endpointHost = worker.endpoint?.host?.includes(":") ? `[${worker.endpoint.host}]` : worker.endpoint?.host;
+        const endpoint = worker.endpoint ? `${endpointHost}:${worker.endpoint.port}` : null;
+        range.textContent = [worker.id, rangeText(worker), endpoint].filter(Boolean).join(" · ");
         title.append(name, range);
         const sub = document.createElement("div");
         sub.className = "stage-sub";
@@ -1078,6 +1079,9 @@
       el("modelBlocks").textContent = `${data.block_count} blocks`;
       el("modelContext").textContent = `${Number(data.max_context).toLocaleString()} tokens`;
       el("endpointValue").textContent = `${location.origin}/v1`;
+      el("routeScope").textContent = data.transport === "direct P2P nodes" ?
+        "Inference follows the configured peer addresses directly; public discovery is not connected." :
+        "Worker processes run on this computer; no remote nodes or public discovery are connected.";
       el("routeTransport").textContent = data.transport;
       el("backendLabel").textContent = `${data.backend} · ${data.transport}`;
       el("routeBadge").textContent = data.status === "degraded" ? "Route degraded" : data.status === "busy" ? "Inference active" : "Route ready";

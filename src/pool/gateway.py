@@ -490,6 +490,7 @@ class PoolGateway:
           memory = None
       if not isinstance(memory, dict):
         memory = None
+      endpoint = getattr(worker, "endpoint", None)
       if memory is not None and device.split(":", 1)[0].upper() == "CUDA":
         if process is not None:
           memory["gpu_vram_bytes"] = gpu_processes.get(process.pid)
@@ -503,6 +504,7 @@ class PoolGateway:
             identity = hardware.get("device_id") or f"{device}:{hardware.get('name')}:{capacity}"
             pool_gpu_capacities[identity] = capacity
       workers.append({"id": spec.address.range_id, "node_id": getattr(worker, "node_id", None),
+        "endpoint": None if endpoint is None else {"host": endpoint.host, "port": endpoint.port},
         "start_block": spec.start_block, "end_block": spec.end_block,
         "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
         "hardware": getattr(worker, "hardware", {"label": device}),

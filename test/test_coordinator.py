@@ -1,6 +1,7 @@
 import json
 import unittest
 from pathlib import Path
+from time import monotonic_ns
 
 from pool.model import add_tinygrad_path
 
@@ -9,8 +10,8 @@ MANIFEST_PATH = ROOT / "manifests" / "smollm2-135m-instruct-q8_0.json"
 manifest = json.loads(MANIFEST_PATH.read_text())
 add_tinygrad_path(manifest["tinygrad_commit"])
 
-from pool.runtime import InProcessCoordinator, cpu_specs  # noqa: E402
-from pool.protocol import FakeWorker, StageAddress, StageSpec  # noqa: E402
+from pool.runtime import InProcessCoordinator, ModelRange, _stage_worker, cpu_specs  # noqa: E402
+from pool.protocol import MAX_SESSION_NS, FakeWorker, OpenSession, SessionRef, StageAddress, StageSpec  # noqa: E402
 
 class TestCoordinator(unittest.TestCase):
   def setUp(self):
@@ -70,6 +71,62 @@ class TestCoordinator(unittest.TestCase):
     for shard_count in (0, 31, 2.0, True):
       with self.subTest(shard_count=shard_count), self.assertRaisesRegex(ValueError, "shard count"):
         cpu_specs(manifest, "digest", shard_count=shard_count)
+
+  def test_clean_range_reuse_keeps_the_decode_graph(self):
+    session = object.__new__(ModelRange)
+    session.position = 3
+    session.batch_size = 1
+    session._forward = lambda inputs, position: inputs
+    session.prefill_jit = object()
+    session.decode_jit = object()
+    previous_prefill, decode_graph = session.prefill_jit, session.decode_jit
+    session.reset_for_reuse()
+    self.assertEqual(session.position, 0)
+    self.assertIsNone(session.batch_size)
+    self.assertIsNot(session.prefill_jit, previous_prefill)
+    self.assertIs(session.decode_jit, decode_graph)
+
+  def test_stage_worker_reuses_one_idle_range_for_the_same_reservation(self):
+    class FakeSession:
+      device = "CPU"
+
+      def __init__(self):
+        self.resets = 0
+
+      def reset_for_reuse(self):
+        self.resets += 1
+
+    class FakeRange:
+      device = "CPU"
+
+      def __init__(self):
+        self.created = []
+
+      def new_session(self, max_context):
+        session = FakeSession()
+        self.created.append((max_context, session))
+        return session
+
+    spec = StageSpec(StageAddress(1, "reuse", "range"), 0, 1, "tokens", "logits", 2, 8, 8, 1, "float32")
+    model = FakeRange()
+    worker = _stage_worker(model, spec)
+    first_ref = SessionRef(spec.address, worker.health().worker_instance, "first", "first", 0)
+    first = OpenSession(first_ref, 1, 4, monotonic_ns() + MAX_SESSION_NS)
+    worker.open_session(first)
+    worker.close_session(first_ref)
+    second_ref = SessionRef(spec.address, worker.health().worker_instance, "second", "second", 0)
+    second = OpenSession(second_ref, 1, 4, monotonic_ns() + MAX_SESSION_NS)
+    worker.open_session(second)
+    self.assertEqual(len(model.created), 1)
+    self.assertEqual(model.created[0][1].resets, 1)
+    worker.close_session(second_ref)
+
+    third_ref = SessionRef(spec.address, worker.health().worker_instance, "third", "third", 0)
+    third = OpenSession(third_ref, 1, 5, monotonic_ns() + MAX_SESSION_NS)
+    worker.open_session(third)
+    self.assertEqual(len(model.created), 2)
+    self.assertEqual(model.created[1][0], 5)
+    worker.close_session(third_ref)
 
 if __name__ == "__main__":
   unittest.main()

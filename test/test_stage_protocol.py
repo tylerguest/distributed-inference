@@ -73,6 +73,29 @@ class TestStageProtocol(unittest.TestCase):
     self.assertEqual(health.reserved_kv_bytes, 0)
     self.assertEqual(health.active_sessions, 0)
 
+  def test_runner_release_marks_clean_close_as_reusable(self):
+    released = []
+    worker = StageWorker(self.spec, 16, lambda opened: lambda step: self.worker.step(step).payload,
+                         lambda: self.now, lambda runner, reusable: released.append(reusable))
+    worker.load_range(self.spec.address)
+    ref = SessionRef(self.spec.address, worker.health().worker_instance, "reuse", "reuse", 0)
+    opened = OpenSession(ref, 1, 8, self.now + MAX_SESSION_NS)
+    worker.open_session(opened)
+    worker.close_session(ref)
+    self.assertEqual(released, [True])
+
+  def test_runner_release_discards_a_failed_executor(self):
+    released = []
+    worker = StageWorker(self.spec, 16, lambda opened: lambda step: (_ for _ in ()).throw(RuntimeError("failed")),
+                         lambda: self.now, lambda runner, reusable: released.append(reusable))
+    worker.load_range(self.spec.address)
+    ref = SessionRef(self.spec.address, worker.health().worker_instance, "failed", "failed", 0)
+    opened = OpenSession(ref, 1, 8, self.now + MAX_SESSION_NS)
+    worker.open_session(opened)
+    with self.assertRaisesRegex(RuntimeError, "failed"):
+      worker.step(Step(ref, 0, 0, "prefill", Payload("int32", (1, 1), pack("<i", 1)), opened.expires_ns))
+    self.assertEqual(released, [False])
+
   def test_expired_session_releases_capacity(self):
     self.open()
     self.now = self.opened.expires_ns

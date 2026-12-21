@@ -268,6 +268,8 @@ class TestPeerForwarding(unittest.TestCase):
       self.assertTrue(client.open_session(opened))
 
   def stop_servers(self):
+    for client in getattr(self, "clients", ()):
+      client.shutdown()
     for server in self.servers:
       server.shutdown()
 
@@ -279,6 +281,11 @@ class TestPeerForwarding(unittest.TestCase):
     def respond(connection, metadata, data=b"", error=None):
       if not state["dropped"] and matches(metadata, error):
         state["dropped"] = True
+        try:
+          connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+          pass
+        connection.close()
         return
       original(connection, metadata, data, error)
 
@@ -349,6 +356,20 @@ class TestPeerForwarding(unittest.TestCase):
       ],
     )
 
+  def test_gateway_and_peer_connections_are_reused_across_decode_steps(self):
+    from pool.node import _connect
+
+    first_ref, final_ref = self.refs
+    first = Step(first_ref, 0, 0, "prefill", Payload("int32", (1, 1), pack("<i", 2)), self.deadline_ns)
+    final = StepCall(final_ref, 0, 0, "prefill", self.deadline_ns)
+    self.clients[0].shutdown()
+    with patch("pool.node._connect", wraps=_connect) as connect:
+      self.clients[0].forward_step(first, ((self.servers[1].endpoint, final),))
+      decode = Step(first_ref, 1, 1, "decode", Payload("int32", (1, 1), pack("<i", 3)), self.deadline_ns)
+      next_call = StepCall(final_ref, 1, 1, "decode", self.deadline_ns)
+      self.clients[0].forward_step(decode, ((self.servers[1].endpoint, next_call),))
+      self.assertEqual(connect.call_count, 2)
+
   def test_inprocess_coordinator_uses_node_clients_and_closes_sessions(self):
     for client, ref in zip(self.clients, self.refs):
       client.close_session(ref)
@@ -379,6 +400,8 @@ class TestPeerForwarding(unittest.TestCase):
     self.assertEqual([(event.operation, event.step, event.position) for event in stages], [("prefill", 0, 0), ("decode", 1, 2)])
     self.assertEqual([event.scope for event in stages], ["route", "route"])
     self.assertEqual([worker.health().active_sessions for worker in self.workers], [0, 0])
+    self.assertTrue(all(not client._session_connections for client in self.clients))
+    self.assertFalse(self.servers[0]._downstream)
 
   def test_ambiguous_open_reply_is_reconciled_and_route_cleanup_owns_session(self):
     for client, ref in zip(self.clients, self.refs):

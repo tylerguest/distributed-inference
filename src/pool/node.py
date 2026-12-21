@@ -20,7 +20,7 @@ from pool.protocol import (
   StepResult, WorkerHealth,
 )
 from pool.worker import (
-  _metadata_payload, _metadata_ref, _payload, _ref, _send, _spec, nvidia_memory_usage, process_memory_usage,
+  _metadata_payload, _metadata_ref, _payload, _recv, _ref, _send, _spec, nvidia_memory_usage, process_memory_usage,
   worker_hardware,
 )
 
@@ -181,6 +181,45 @@ def _rpc(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: fl
     raise StageError(str(error.get("code", "REMOTE_ERROR")), str(error.get("message", "remote node failed")))
   return response, payload
 
+class _RPCConnection:
+  """Reuse one framed TCP/TLS stream while preserving one request and response per frame."""
+
+  def __init__(self, endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float,
+               allow_insecure_lan: bool = False):
+    self.endpoint, self.tls_context, self.timeout = endpoint, tls_context, timeout
+    self.allow_insecure_lan = allow_insecure_lan
+    self._connection: socket.socket | None = None
+    self._lock = Lock()
+
+  def _close(self) -> None:
+    connection, self._connection = self._connection, None
+    if connection is not None:
+      try:
+        connection.close()
+      except OSError:
+        pass
+
+  def request(self, metadata: dict[str, Any], data: bytes = b"") -> tuple[dict[str, Any], bytes]:
+    with self._lock:
+      try:
+        if self._connection is None:
+          self._connection = _connect(self.endpoint, self.tls_context, self.timeout, self.allow_insecure_lan)
+        self._connection.settimeout(self.timeout)
+        _send(self._connection, metadata, data)
+        response, payload = _recv(self._connection)
+      except (OSError, TimeoutError, ssl.SSLError) as error:
+        self._close()
+        raise StageError("PEER_UNAVAILABLE", f"node {self.endpoint.node_id} at {self.endpoint.host}:"
+                         f"{self.endpoint.port} failed: {error}") from error
+      if not response.get("ok"):
+        error = response.get("error", {})
+        raise StageError(str(error.get("code", "REMOTE_ERROR")), str(error.get("message", "remote node failed")))
+      return response, payload
+
+  def close(self) -> None:
+    with self._lock:
+      self._close()
+
 class NodeServer:
   """Serve one loaded range and forward each activation to its next peer over a direct connection."""
 
@@ -206,6 +245,8 @@ class NodeServer:
     self.client_context, self.timeout, self.allow_insecure_lan = client_context, timeout, allow_insecure_lan
     self._deadline_lock = Lock()
     self._session_deadlines: dict[SessionRef, int] = {}
+    self._downstream_lock = Lock()
+    self._downstream: dict[tuple[str, str, int], tuple[NodeEndpoint, _RPCConnection]] = {}
     self._lifecycle_lock = Lock()
     self._ready = Event()
     self._closing = False
@@ -216,7 +257,8 @@ class NodeServer:
     class Handler(socketserver.BaseRequestHandler):
       def handle(inner_self) -> None:
         inner_self.request.settimeout(timeout)
-        self._handle(inner_self.request)
+        while self._handle(inner_self.request):
+          pass
 
     class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
       allow_reuse_address = True
@@ -244,8 +286,25 @@ class NodeServer:
                remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
     step = Step(call.ref, call.index, call.position, call.operation, payload, call.deadline_ns)
     metadata = {"op": "chain", "step": _encode_step(step), "hops": [_encode_call(peer, next_call) for peer, next_call in remaining]}
-    response, data = _rpc(endpoint, self.client_context, self.timeout, metadata, payload.data, self.allow_insecure_lan)
+    key = (call.ref.request_id, call.ref.session_id, call.ref.route_epoch)
+    with self._downstream_lock:
+      cached = self._downstream.get(key)
+      if cached is None or cached[0] != endpoint:
+        if cached is not None:
+          cached[1].close()
+        connection = _RPCConnection(endpoint, self.client_context, self.timeout, self.allow_insecure_lan)
+        self._downstream[key] = (endpoint, connection)
+      else:
+        connection = cached[1]
+    response, data = connection.request(metadata, payload.data)
     return _result(response["result"], data)
+
+  def _close_downstream(self, ref: SessionRef) -> None:
+    key = (ref.request_id, ref.session_id, ref.route_epoch)
+    with self._downstream_lock:
+      cached = self._downstream.pop(key, None)
+    if cached is not None:
+      cached[1].close()
 
   def _default_device_options(self) -> tuple[dict[str, Any], ...]:
     options = [{"device": "CPU", "hardware": worker_hardware("CPU")}]
@@ -331,9 +390,7 @@ class NodeServer:
       return {"device": self.device, "hardware": self.hardware,
               "gpu_contribution_bytes": self.gpu_contribution_bytes}
 
-  def _handle(self, connection: socket.socket) -> None:
-    from pool.worker import _recv
-
+  def _handle(self, connection: socket.socket) -> bool:
     try:
       request, data = _recv(connection)
       self._prune_session_deadlines()
@@ -347,11 +404,11 @@ class NodeServer:
                                      "gpu_contribution_bytes": self.gpu_contribution_bytes,
                                      "device_options": self._device_status(),
                                      "supports_configuration": self.worker_factory is not None})
-        return
+        return True
       if operation == "configure":
         configured = self._configure(request.get("device"), request.get("gpu_contribution_bytes"))
         self._respond(connection, configured)
-        return
+        return True
       if operation == "open":
         opened = _decode_open(request["opened"])
         with self._deadline_lock:
@@ -365,7 +422,7 @@ class NodeServer:
         with self._deadline_lock:
           self._session_deadlines.setdefault(opened.ref, opened.expires_ns)
         self._respond(connection, {"opened": created})
-        return
+        return True
       if operation in ("step", "chain"):
         step = _decode_step(request["step"], data)
         with self._deadline_lock:
@@ -383,7 +440,7 @@ class NodeServer:
           endpoint, call = _decode_call(hops[0])
           result = self._forward(endpoint, call, result.payload, tuple(_decode_call(hop) for hop in hops[1:]))
         self._respond(connection, {"result": _result_metadata(result)}, result.payload.data)
-        return
+        return True
       if operation in ("close", "cancel"):
         ref = _ref(request["ref"])
         with self._worker_lock:
@@ -391,21 +448,26 @@ class NodeServer:
           method(ref)
         with self._deadline_lock:
           self._session_deadlines.pop(ref, None)
+        self._close_downstream(ref)
         self._respond(connection, {})
-        return
+        return True
       if operation == "memory":
         with self._worker_lock:
           self._respond(connection, {"memory": self._memory_usage()})
-        return
+        return True
       self._respond(connection, {}, error=StageError("UNKNOWN_OPERATION", "unknown node RPC operation"))
+      return True
     except StageError as error:
       self._respond(connection, {}, error=error)
+      return True
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
       self._respond(connection, {}, error=StageError("BAD_REQUEST", str(error)))
+      return True
     except (OSError, TimeoutError, ssl.SSLError):
-      return
+      return False
     except Exception as error:
       self._respond(connection, {}, error=StageError("NODE_ERROR", str(error)))
+      return True
 
   @staticmethod
   def _respond(connection: socket.socket, metadata: dict[str, Any], data: bytes = b"", error: StageError | None = None) -> None:
@@ -421,6 +483,8 @@ class NodeServer:
       expired = [ref for ref, deadline in self._session_deadlines.items() if deadline <= now]
       for ref in expired:
         self._session_deadlines.pop(ref, None)
+    for ref in expired:
+      self._close_downstream(ref)
 
   def _memory_usage(self) -> dict[str, Any]:
     worker_pid = getattr(self.worker, "pid", os.getpid())
@@ -480,6 +544,10 @@ class NodeServer:
     if thread is not None and thread is not current_thread() and thread.is_alive():
       thread.join(timeout=self.timeout)
     self._server.server_close()
+    with self._downstream_lock:
+      downstream, self._downstream = tuple(self._downstream.values()), {}
+    for _, connection in downstream:
+      connection.close()
     with self._worker_lock:
       shutdown = getattr(self.worker, "shutdown", None)
       if callable(shutdown):
@@ -513,6 +581,8 @@ class NodeClient:
     self.supports_configuration = False
     self._open_lock = Lock()
     self._opened: dict[SessionRef, tuple[OpenSession, dict[str, Any], bool | None]] = {}
+    self._session_lock = Lock()
+    self._session_connections: dict[SessionRef, _RPCConnection] = {}
 
   def _rpc(self, metadata: dict[str, Any], data: bytes = b"", timeout: float | None = None) -> tuple[dict[str, Any], bytes]:
     return _rpc(self.endpoint, self.tls_context, self.timeout if timeout is None else timeout, metadata, data,
@@ -528,6 +598,28 @@ class NodeClient:
         return self._rpc(metadata, data, timeout)
       except StageError as retry_error:
         raise retry_error from error
+
+  def _session_rpc(self, ref: SessionRef, metadata: dict[str, Any], data: bytes = b"") -> tuple[dict[str, Any], bytes]:
+    with self._session_lock:
+      connection = self._session_connections.get(ref)
+      if connection is None:
+        connection = _RPCConnection(self.endpoint, self.tls_context, self.timeout, self.allow_insecure_lan)
+        self._session_connections[ref] = connection
+    try:
+      return connection.request(metadata, data)
+    except StageError as error:
+      if error.code != "PEER_UNAVAILABLE":
+        raise
+      try:
+        return connection.request(metadata, data)
+      except StageError as retry_error:
+        raise retry_error from error
+
+  def _drop_session_connection(self, ref: SessionRef) -> None:
+    with self._session_lock:
+      connection = self._session_connections.pop(ref, None)
+    if connection is not None:
+      connection.close()
 
   def health(self) -> WorkerHealth:
     response, _ = self._rpc({"op": "health"}, timeout=min(self.timeout, STATUS_TIMEOUT))
@@ -575,7 +667,7 @@ class NodeClient:
         self._opened[opened.ref] = (opened, wire, None)
       metadata = {"op": "open", "opened": wire}
       try:
-        response, _ = self._rpc(metadata)
+        response, _ = self._session_rpc(opened.ref, metadata)
       except StageError as error:
         if error.code != "PEER_UNAVAILABLE":
           if cached is None:
@@ -584,41 +676,42 @@ class NodeClient:
             self._opened[opened.ref] = cached
           raise
         try:
-          response, _ = self._rpc(metadata)
-        except StageError as retry_error:
-          try:
-            self._rpc_retry({"op": "close", "ref": _metadata_ref(opened.ref)}, timeout=min(self.timeout, STATUS_TIMEOUT))
-          except StageError:
-            pass
-          self._opened.pop(opened.ref, None)
-          raise retry_error from error
-        owned = new_intent or was_pending or bool(response["opened"])
-        self._opened[opened.ref] = (opened, wire, owned)
-        return owned
-      owned = was_pending or bool(response["opened"])
+          self._rpc_retry({"op": "close", "ref": _metadata_ref(opened.ref)}, timeout=min(self.timeout, STATUS_TIMEOUT))
+        except StageError:
+          pass
+        self._drop_session_connection(opened.ref)
+        self._opened.pop(opened.ref, None)
+        raise error
+      owned = new_intent or was_pending or bool(response["opened"])
       self._opened[opened.ref] = (opened, wire, owned)
       return owned
 
   def step(self, request: Step) -> StepResult:
-    response, data = self._rpc_retry({"op": "step", "step": _encode_step(request)}, request.payload.data)
+    response, data = self._session_rpc(request.ref, {"op": "step", "step": _encode_step(request)}, request.payload.data)
     return _result(response["result"], data)
 
   def forward_step(self, request: Step, hops: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
     if len(hops) > MAX_CHAIN_HOPS:
       raise ValueError(f"route can contain at most {MAX_CHAIN_HOPS} downstream nodes")
     metadata = {"op": "chain", "step": _encode_step(request), "hops": [_encode_call(endpoint, call) for endpoint, call in hops]}
-    response, data = self._rpc_retry(metadata, request.payload.data)
+    response, data = self._session_rpc(request.ref, metadata, request.payload.data)
     return _result(response["result"], data)
 
   def close_session(self, ref: SessionRef) -> None:
-    self._rpc_retry({"op": "close", "ref": _metadata_ref(ref)})
-    with self._open_lock:
-      self._opened.pop(ref, None)
+    try:
+      self._session_rpc(ref, {"op": "close", "ref": _metadata_ref(ref)})
+      with self._open_lock:
+        self._opened.pop(ref, None)
+    finally:
+      self._drop_session_connection(ref)
 
   def cancel_session(self, ref: SessionRef) -> None:
-    self._rpc_retry({"op": "cancel", "ref": _metadata_ref(ref)})
-    with self._open_lock:
-      self._opened.pop(ref, None)
+    try:
+      self._session_rpc(ref, {"op": "cancel", "ref": _metadata_ref(ref)})
+      with self._open_lock:
+        self._opened.pop(ref, None)
+    finally:
+      self._drop_session_connection(ref)
 
   def memory_usage(self) -> dict[str, Any]:
     response, _ = self._rpc({"op": "memory"}, timeout=min(self.timeout, STATUS_TIMEOUT))
@@ -626,6 +719,10 @@ class NodeClient:
 
   def shutdown(self) -> None:
     """A gateway cannot stop a user-owned node process."""
+    with self._session_lock:
+      connections, self._session_connections = tuple(self._session_connections.values()), {}
+    for connection in connections:
+      connection.close()
 
 def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
   if any(value is not None for value in (args.tls_ca, args.tls_cert, args.tls_key)) and not all(

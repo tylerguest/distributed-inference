@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from struct import pack
 from sys import byteorder
+from threading import Lock
 from time import monotonic_ns
 from uuid import uuid4
 
@@ -76,6 +77,12 @@ class ModelRange:
     session.prefill_jit = TinyJit(session._forward)
     session.decode_jit = TinyJit(session._forward)
     return session
+
+  def reset_for_reuse(self) -> None:
+    """Start a fresh sequence while keeping this range's captured decode graph and KV buffers."""
+    self.position = 0
+    self.batch_size = None
+    self.prefill_jit = TinyJit(self._forward)
 
   def __call__(self, stage_input: Tensor, start_pos: int) -> Tensor:
     first = self.block_range[0] == 0
@@ -156,17 +163,41 @@ def _tensor(payload: Payload, device: str = "CPU") -> Tensor:
   dtype = {"int32": dtypes.int32, "float16": dtypes.half, "float32": dtypes.float32}[payload.dtype]
   return Tensor(payload.data, dtype=dtype, device=device).reshape(payload.shape)
 
+class _RangeRunner:
+  def __init__(self, session: ModelRange, key: tuple[int, int]):
+    self.session, self.key = session, key
+
+  def __call__(self, step: Step) -> Payload:
+    output = self.session(_tensor(step.payload, self.session.device), step.position).cast(dtypes.float32)
+    return Payload("float32", output.shape, output.data().tobytes())
+
 def _stage_worker(model: ModelRange, spec: StageSpec) -> StageWorker:
+  idle_lock = Lock()
+  idle: tuple[tuple[int, int], ModelRange] | None = None
+
   def open_runner(opened: OpenSession) -> Callable[[Step], Payload]:
-    session = model.new_session(opened.max_context)
+    nonlocal idle
+    key = (opened.batch_size, opened.max_context)
+    with idle_lock:
+      if idle is not None and idle[0] == key:
+        session = idle[1]
+        idle = None
+      else:
+        idle = None
+        session = model.new_session(opened.max_context)
+    return _RangeRunner(session, key)
 
-    def run(step: Step) -> Payload:
-      output = session(_tensor(step.payload, model.device), step.position).cast(dtypes.float32)
-      return Payload("float32", output.shape, output.data().tobytes())
+  def release_runner(runner: Callable[[Step], Payload], reusable: bool) -> None:
+    nonlocal idle
+    if not reusable or not isinstance(runner, _RangeRunner):
+      return
+    runner.session.reset_for_reuse()
+    with idle_lock:
+      if idle is None or idle[0] != runner.key:
+        idle = (runner.key, runner.session)
 
-    return run
-
-  worker = StageWorker(spec, spec.max_context * spec.kv_bytes_per_token, open_runner)
+  worker = StageWorker(spec, spec.max_context * spec.kv_bytes_per_token, open_runner,
+                       release_runner=release_runner)
   worker.load_range(spec.address)
   return worker
 

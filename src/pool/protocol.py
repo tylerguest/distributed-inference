@@ -115,9 +115,11 @@ class StageWorker:
   """Keep protocol ordering and replay state separate from the range executor."""
 
   def __init__(self, spec: StageSpec, kv_capacity: int, make_runner: Callable[[OpenSession], Callable[[Step], Payload]],
-               clock_ns: Callable[[], int] = monotonic_ns):
+               clock_ns: Callable[[], int] = monotonic_ns,
+               release_runner: Callable[[Callable[[Step], Payload], bool], None] | None = None):
     self.spec, self.kv_capacity, self._clock = spec, kv_capacity, clock_ns
     self._make_runner = make_runner
+    self._release_runner = release_runner
     self._instance = uuid4().hex
     self._loaded = False
     self._reserved = 0
@@ -143,7 +145,7 @@ class StageWorker:
     for key in [key for key, session in self._sessions.items() if session.opened.expires_ns <= now]:
       session = self._sessions.pop(key)
       if not session.closed:
-        self._reserved -= session.reserved
+        self._release(session, reusable=True)
 
   def health(self) -> WorkerHealth:
     with self._lock:
@@ -240,16 +242,19 @@ class StageWorker:
         if payload.dtype != dtype or payload.shape != shape or len(payload.data) != prod(shape) * ITEM_BYTES[dtype]:
           raise StageError("INVALID_OUTPUT", "executor output does not match the stage spec")
       except BaseException:
-        self._release(session)
+        self._release(session, reusable=False)
         raise
       result = StepResult(request.ref, request.index, end, payload)
       session.last = (request, result)
       return result
 
-  def _release(self, session: _Session) -> None:
+  def _release(self, session: _Session, reusable: bool = True) -> None:
+    runner = session.runner
     self._reserved -= session.reserved
     session.closed = True
     session.last = session.runner = None
+    if runner is not None and self._release_runner is not None:
+      self._release_runner(runner, reusable)
 
   def close_session(self, ref: SessionRef) -> None:
     with self._lock:

@@ -158,8 +158,8 @@ def main() -> int:
     stage4_reference(args.gguf, manifest, digest, args.prompt, args.max_new_tokens)
     return 0
 
-    from pool.runtime import InProcessCoordinator, cpu_specs
-    from pool.worker import process_memory_usage, start_worker
+  from pool.runtime import InProcessCoordinator, cpu_specs
+  from pool.worker import process_memory_usage, start_worker
   from tinygrad.llm.gguf import gguf_parse
   from tinygrad.llm.tokenizer import SimpleTokenizer
 

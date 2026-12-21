@@ -88,7 +88,7 @@ class FakeGPUWorker:
 class FakeNodeStatusWorker:
   is_node = True
   node_id = "node-b"
-  device = "CPU"
+  device = "unknown"
   hardware = {"kind": "CPU", "name": "Test CPU"}
 
   def __init__(self, health_error=None, memory_error=None, entered=None, release=None):
@@ -233,6 +233,7 @@ class TestPoolGatewayRemoteStatus(unittest.TestCase):
       status = service.status()
     self.assertEqual(status["status"], "degraded")
     self.assertEqual(status["workers"][0]["status"], "offline")
+    self.assertEqual(status["backend"], "unknown")
 
   def test_node_identity_is_included_in_worker_status(self):
     service = self.make_service(FakeNodeStatusWorker())

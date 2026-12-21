@@ -480,7 +480,8 @@ class PoolGateway:
       except (ConnectionError, KeyError, OSError, StageError, TimeoutError, TypeError, ValueError):
         loaded = False
       device = getattr(worker, "device", "CPU")
-      devices.add(device)
+      if device != "unknown":
+        devices.add(device)
       memory = None
       if loaded and callable(getattr(worker, "memory_usage", None)):
         try:
@@ -509,7 +510,7 @@ class PoolGateway:
         "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
     block_count = max((worker["end_block"] for worker in workers), default=0)
     route_status = "degraded" if any(worker["status"] == "offline" for worker in workers) else "busy" if active_requests else "ready"
-    backend = " + ".join(sorted(devices)) if len(devices) > 1 else next(iter(devices), "CPU")
+    backend = " + ".join(sorted(devices)) if len(devices) > 1 else next(iter(devices), "unknown")
     if len(devices) > 1:
       backend = f"Mixed · {backend}"
     available_budget = available_gpu_budget(gpus, worker_gpu_vram)

@@ -103,6 +103,11 @@ format messages before they enter the worker route. This first slice accepts tex
 sampling and tool parameters return structured errors. It caps request bodies at 1 MiB and returns HTTP 429 while the single route is busy. Jinja2 must be
 installed in the active virtual environment.
 
+Clients may send an `Idempotency-Key` of 1–128 visible ASCII characters. Reusing the key with the same JSON request replays the completed JSON or SSE
+response for up to ten minutes after its most recent use, subject to 128 entries and 8 MiB of cached response data. Reusing it with a different body
+returns HTTP 409. If a request is still running, disconnected, failed, or its response exceeded the cache budget, a retry returns HTTP 409 instead of
+starting another generation. This cache is local, in-memory, and not a stream resume mechanism; a gateway restart forgets it.
+
 ## Code style
 
 Python follows tinygrad's 2-space indentation, 150-character line limit, and compact blank-line style: one blank line between top-level blocks and no trailing blank line. Run `ruff check .` before committing; keep this spacing when editing because Ruff's formatter expands top-level separation.

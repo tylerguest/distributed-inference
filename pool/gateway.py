@@ -1,8 +1,10 @@
 """Serve an OpenAI-compatible chat API over the local Pool worker route."""
 
 import argparse
+from collections import OrderedDict
 from contextlib import ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -10,7 +12,7 @@ from pathlib import Path
 import re
 import socket
 import sys
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 import time
 from typing import Any, Iterator
 from uuid import uuid4
@@ -32,7 +34,19 @@ class GatewayError(Exception):
     super().__init__(message)
     self.status, self.code, self.param = status, code, param
 
+@dataclass
+class IdempotencyRecord:
+  fingerprint: str
+  state: str
+  value: Any = None
+  updated: float = 0.0
+  value_bytes: int = 0
+
 class PoolGateway:
+  idempotency_ttl = 600
+  max_idempotency_entries = 128
+  max_idempotency_bytes = 8 * 1024 * 1024
+
   def __init__(self, model_id: str, tokenizer: Any, template: Any, route: Any, *, max_active_requests: int = 1,
                max_request_bytes: int = 1_048_576, default_max_tokens: int = 32):
     if max_active_requests < 1 or max_request_bytes < 1 or default_max_tokens < 1:
@@ -40,6 +54,9 @@ class PoolGateway:
     self.model_id, self.tokenizer, self.template, self.route = model_id, tokenizer, template, route
     self.max_request_bytes, self.default_max_tokens = max_request_bytes, default_max_tokens
     self.admission = BoundedSemaphore(max_active_requests)
+    self._idempotency: OrderedDict[str, IdempotencyRecord] = OrderedDict()
+    self._idempotency_lock = Lock()
+    self._idempotency_bytes = 0
 
   def _messages(self, value: Any) -> list[dict[str, str]]:
     if not isinstance(value, list) or not value:
@@ -102,11 +119,86 @@ class PoolGateway:
       raise GatewayError("prompt and completion exceed the model context limit", code="context_length_exceeded", param="messages")
     return PreparedChat(prompt_ids, max_tokens, model, body.get("stream", False), include_usage)
 
-  def generate(self, request: PreparedChat) -> Iterator[int]:
-    for token in self.route.generate(request.prompt_ids, request.max_tokens, stop_token_id=self.tokenizer.eos_id):
+  def generate(self, request: PreparedChat, request_id: str) -> Iterator[int]:
+    for token in self.route.generate(request.prompt_ids, request.max_tokens, stop_token_id=self.tokenizer.eos_id, request_id=request_id):
       if self.tokenizer.is_end(token):
         return
       yield token
+
+  def claim_idempotency(self, key: str | None, fingerprint: str) -> Any:
+    if key is None:
+      return None
+    if not key or len(key) > 128 or any(ord(char) < 33 or ord(char) > 126 for char in key):
+      raise GatewayError("Idempotency-Key must be 1 to 128 visible ASCII characters", param="Idempotency-Key")
+    now = time.monotonic()
+    with self._idempotency_lock:
+      for old_key, record in list(self._idempotency.items()):
+        if record.state != "running" and now - record.updated > self.idempotency_ttl:
+          self._remove_idempotency(old_key)
+      record = self._idempotency.get(key)
+      if record is not None:
+        self._idempotency.move_to_end(key)
+        record.updated = now
+        if record.fingerprint != fingerprint:
+          raise GatewayError("Idempotency-Key was already used for a different request", status=409, code="idempotency_conflict")
+        if record.state == "complete":
+          return record.value
+        code = "idempotency_in_progress" if record.state == "running" else "idempotency_incomplete"
+        raise GatewayError("request with this Idempotency-Key is not replayable yet", status=409, code=code)
+      if len(self._idempotency) >= self.max_idempotency_entries:
+        expired_key = next((old_key for old_key, old in self._idempotency.items() if old.state != "running"), None)
+        if expired_key is None:
+          raise GatewayError("Idempotency-Key cache is full", status=503, code="idempotency_cache_full")
+        self._remove_idempotency(expired_key)
+      self._idempotency[key] = IdempotencyRecord(fingerprint, "running", updated=now)
+      return None
+
+  def _remove_idempotency(self, key: str) -> None:
+    record = self._idempotency.pop(key, None)
+    if record is not None:
+      self._idempotency_bytes -= record.value_bytes
+
+  def unclaim_idempotency(self, key: str | None) -> None:
+    if key is None:
+      return
+    with self._idempotency_lock:
+      record = self._idempotency.get(key)
+      if record is not None and record.state == "running":
+        self._remove_idempotency(key)
+
+  def complete_idempotency(self, key: str | None, value: Any) -> None:
+    if key is None:
+      return
+    with self._idempotency_lock:
+      record = self._idempotency.get(key)
+      if record is not None and record.state == "running":
+        value_bytes = sum(map(len, value["events"])) if value["stream"] else len(json.dumps(value).encode("utf-8"))
+        if value_bytes > self.max_idempotency_bytes:
+          record.state, record.updated = "aborted", time.monotonic()
+          return
+        for old_key, old in list(self._idempotency.items()):
+          if self._idempotency_bytes + value_bytes <= self.max_idempotency_bytes:
+            break
+          if old_key != key and old.state != "running":
+            self._remove_idempotency(old_key)
+        if self._idempotency_bytes + value_bytes > self.max_idempotency_bytes:
+          record.state, record.updated = "aborted", time.monotonic()
+          return
+        record.state, record.value, record.updated = "complete", value, time.monotonic()
+        record.value_bytes = value_bytes
+        self._idempotency_bytes += value_bytes
+
+  def abort_idempotency(self, key: str | None) -> None:
+    if key is None:
+      return
+    with self._idempotency_lock:
+      record = self._idempotency.get(key)
+      if record is not None and record.state == "running":
+        record.state, record.value, record.updated = "aborted", None, time.monotonic()
+
+  @staticmethod
+  def request_id(key: str | None) -> str:
+    return f"chatcmpl-{sha256(key.encode()).hexdigest()[:24]}" if key is not None else f"chatcmpl-{uuid4().hex[:24]}"
 
   @staticmethod
   def build_template(tokenizer: Any) -> Any:
@@ -178,9 +270,12 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
     return {"id": request_id, "object": "chat.completion.chunk", "created": created, "model": model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
 
-  def _write_event(self, value: dict[str, Any] | str) -> None:
+  def _write_event(self, value: dict[str, Any] | str, events: list[bytes] | None = None) -> None:
     data = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+    encoded = f"data: {data}\n\n".encode("utf-8")
+    if events is not None:
+      events.append(encoded)
+    self.wfile.write(encoded)
     self.wfile.flush()
 
   def _usage(self, prompt_tokens: int, completion_tokens: int) -> dict[str, int]:
@@ -195,18 +290,19 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
     except OSError:
       return True
 
-  def _stream(self, request: PreparedChat, request_id: str, created: int) -> None:
+  def _stream(self, request: PreparedChat, request_id: str, created: int) -> tuple[bool, tuple[bytes, ...]]:
     self.send_response(200)
     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
     self.send_header("Cache-Control", "no-cache, no-transform")
     self.send_header("Connection", "close")
     self.send_header("X-Accel-Buffering", "no")
     self.end_headers()
-    generation = self.server.service.generate(request)
+    generation = self.server.service.generate(request, request_id)
     decoder = self.server.service.tokenizer.stream_decoder()
+    events: list[bytes] = []
     completion_tokens, stopped, disconnected = 0, False, False
     try:
-      self._write_event(self._chunk(request_id, created, request.model, {"role": "assistant"}))
+      self._write_event(self._chunk(request_id, created, request.model, {"role": "assistant"}), events)
       while True:
         if self._client_disconnected():
           disconnected = True
@@ -221,32 +317,48 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
         completion_tokens += 1
         text = decoder(token)
         if text:
-          self._write_event(self._chunk(request_id, created, request.model, {"content": text}))
+          self._write_event(self._chunk(request_id, created, request.model, {"content": text}), events)
       if disconnected:
-        return
+        return False, tuple(events)
       tail = decoder()
       if tail:
-        self._write_event(self._chunk(request_id, created, request.model, {"content": tail}))
+        self._write_event(self._chunk(request_id, created, request.model, {"content": tail}), events)
       finish_reason = "stop" if stopped else "length" if completion_tokens >= request.max_tokens else "stop"
-      self._write_event(self._chunk(request_id, created, request.model, {}, finish_reason))
+      self._write_event(self._chunk(request_id, created, request.model, {}, finish_reason), events)
       if request.include_usage:
         self._write_event({"id": request_id, "object": "chat.completion.chunk", "created": created, "model": request.model,
-                           "choices": [], "usage": self._usage(len(request.prompt_ids), completion_tokens)})
-      self._write_event("[DONE]")
+                           "choices": [], "usage": self._usage(len(request.prompt_ids), completion_tokens)}, events)
+      self._write_event("[DONE]", events)
+      return True, tuple(events)
     except (BrokenPipeError, ConnectionResetError):
-      pass
+      return False, tuple(events)
     except Exception:
       error = {"error": {"message": "generation failed", "type": "server_error", "code": "generation_failed"}}
       try:
-        self._write_event(error)
-        self._write_event("[DONE]")
+        self._write_event(error, events)
+        self._write_event("[DONE]", events)
+        return True, tuple(events)
       except OSError:
-        pass
+        return False, tuple(events)
     finally:
       generation.close()
 
-  def _complete(self, request: PreparedChat, request_id: str, created: int) -> None:
-    generation = self.server.service.generate(request)
+  def _replay_stream(self, events: tuple[bytes, ...]) -> None:
+    self.send_response(200)
+    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    self.send_header("Cache-Control", "no-cache, no-transform")
+    self.send_header("Connection", "close")
+    self.send_header("X-Accel-Buffering", "no")
+    self.end_headers()
+    try:
+      for event in events:
+        self.wfile.write(event)
+      self.wfile.flush()
+    except OSError:
+      pass
+
+  def _complete(self, request: PreparedChat, request_id: str, created: int) -> dict[str, Any] | None:
+    generation = self.server.service.generate(request, request_id)
     decoder = self.server.service.tokenizer.stream_decoder()
     tokens, pieces, stopped, disconnected = [], [], False, False
     try:
@@ -275,22 +387,45 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces) or None},
                              "finish_reason": finish_reason}],
                 "usage": self._usage(len(request.prompt_ids), len(tokens))}
-    self._send_json(response)
+    return response
 
   def do_POST(self) -> None:
     if self.path != "/v1/chat/completions":
       self._send_error(GatewayError("endpoint not found", status=404, code="not_found"))
       return
-    if not self.server.service.admission.acquire(blocking=False):
-      self._send_error(GatewayError("the local Pool route is busy", status=429, code="server_busy"))
-      return
+    idempotency_key = None
+    idempotency_claimed = False
+    admitted = False
     try:
-      prepared = self.server.service.prepare(self._read_body())
-      request_id, created = f"chatcmpl-{uuid4().hex[:24]}", int(time.time())
+      body = self._read_body()
+      prepared = self.server.service.prepare(body)
+      idempotency_key = self.headers.get("Idempotency-Key")
+      fingerprint = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+      cached = self.server.service.claim_idempotency(idempotency_key, fingerprint)
+      idempotency_claimed = idempotency_key is not None and cached is None
+      request_id, created = self.server.service.request_id(idempotency_key), int(time.time())
+      if cached is not None:
+        if cached["stream"]:
+          self._replay_stream(cached["events"])
+        else:
+          self._send_json(cached["response"])
+        return
+      if not self.server.service.admission.acquire(blocking=False):
+        if idempotency_claimed:
+          self.server.service.unclaim_idempotency(idempotency_key)
+          idempotency_claimed = False
+        self._send_error(GatewayError("the local Pool route is busy", status=429, code="server_busy"))
+        return
+      admitted = True
       if prepared.stream:
-        self._stream(prepared, request_id, created)
+        finished, events = self._stream(prepared, request_id, created)
+        if finished:
+          self.server.service.complete_idempotency(idempotency_key, {"stream": True, "events": events})
       else:
-        self._complete(prepared, request_id, created)
+        response = self._complete(prepared, request_id, created)
+        if response is not None:
+          self.server.service.complete_idempotency(idempotency_key, {"stream": False, "response": response})
+          self._send_json(response)
     except GatewayError as error:
       if not self.wfile.closed:
         self._send_error(error)
@@ -305,7 +440,10 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
       if not self.wfile.closed:
         self._send_json({"error": {"message": "Pool generation failed", "type": "server_error", "code": "generation_failed"}}, 500)
     finally:
-      self.server.service.admission.release()
+      if idempotency_claimed:
+        self.server.service.abort_idempotency(idempotency_key)
+      if admitted:
+        self.server.service.admission.release()
 
 class PoolHTTPServer(ThreadingHTTPServer):
   daemon_threads = True

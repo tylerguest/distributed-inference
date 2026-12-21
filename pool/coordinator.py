@@ -49,7 +49,7 @@ class InProcessCoordinator:
     self.max_context = min(worker.spec.max_context for worker in workers)
 
   def generate(self, token_ids: tuple[int, ...], max_new_tokens: int, *, on_event: Callable[[StageEvent], None] | None = None,
-               stop_token_id: int | None = None) -> Iterator[int]:
+               stop_token_id: int | None = None, request_id: str | None = None) -> Iterator[int]:
     """Yield committed greedy tokens. Close a partially consumed iterator to cancel."""
     if not token_ids or max_new_tokens < 1:
       raise ValueError("generation requires a prompt and a positive output budget")
@@ -61,7 +61,7 @@ class InProcessCoordinator:
       raise ValueError("prompt token ID outside the vocabulary")
 
     deadline = monotonic_ns() + 240_000_000_000
-    request_id, session_id = uuid4().hex, uuid4().hex
+    request_id, session_id = request_id or uuid4().hex, uuid4().hex
     refs = [SessionRef(worker.spec.address, worker.health().worker_instance, request_id, session_id, 0) for worker in self.workers]
     route = [(worker, OpenSession(ref, 1, context, deadline)) for worker, ref in zip(self.workers, refs)]
     history = list(token_ids)

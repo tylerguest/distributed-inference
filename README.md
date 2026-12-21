@@ -164,13 +164,14 @@ node update design. The planned volunteer flow is for each node to notify its ow
 
 ### Owner-controlled updates
 
-The packaged `pool` command is the owner-run path for volunteer nodes. Its first PyPI release is not published yet; the release workflow is ready in
-`.github/workflows/release.yml` and requires a one-time PyPI Trusted Publisher configuration for this GitHub repository.
+The packaged `pool` command is the owner-run path for volunteer nodes. Pool releases are attached to GitHub Releases; nodes check a small release
+descriptor and download the wheel directly from GitHub. Pool does not need a PyPI package or a Git checkout on a volunteer machine. `pip` may still use a
+configured package index to install missing Python dependencies.
 
-After the first release is available, install it once and set up tinygrad at the commit included in that Pool release:
+After the first release is available, download its wheel and install it once. Then set up tinygrad at the commit included in that Pool release:
 
 ```bash
-pipx install distributed-inference-pool
+pipx install ./distributed_inference_pool-<version>-py3-none-any.whl
 pool setup
 pool node start --range-index 1 --host 0.0.0.0 --allow-insecure-lan
 ```
@@ -180,11 +181,11 @@ from the dashboard are saved there too. It downloads SmolLM2 on first use, verif
 matching range index for the model stage assigned to that computer. The LAN flags above are for the current trusted-Wi-Fi proof; a public node should
 wait for the authenticated peer transport.
 
-The running CLI checks for a stable Pool release on a background thread, so a slow or unavailable package index does not delay node startup. It prints a
-notice when a newer version is available. The owner stops the node, runs `pool update`, and restarts it with `pool node start`. `pool update --check` only
-checks availability, and `pool update` refuses to modify an environment while a node started through this CLI is running. The updater checks the wheel
-SHA-256 published by PyPI and installs the exact tinygrad commit bundled in that release's `tinygrad.lock`. It never applies an update or restarts the
-node on its own.
+The running CLI checks for a stable Pool release on a background thread, so an unavailable release server does not delay node startup. It prints a notice
+when a newer version is available. The owner stops the node, runs `pool update`, and restarts it with `pool node start`. `pool update --check` only checks
+availability, and `pool update` refuses to modify an environment while a node started through this CLI is running. The updater checks the wheel SHA-256
+from the GitHub release descriptor and installs the exact tinygrad commit bundled in that release's `tinygrad.lock`. It never applies an update or
+restarts the node on its own.
 
 The existing `scripts/start_node.sh` remains the source-checkout developer launcher. It does not auto-update and is not the volunteer release path.
 

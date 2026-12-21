@@ -138,13 +138,13 @@ def _update(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     print(f"Could not check for a Pool update: {error}", file=sys.stderr)
     return 1
   if release is None:
-    print("Pool is up to date." if args.check else "No newer Pool release is published yet.")
+    print("No newer stable Pool release is available." if args.check else "No newer Pool release is published yet.")
     return 0
-  version = release[0]
+  version = release.version
   if args.check:
     print(f"Pool {version} is available. Stop the node, then run `pool update` to install it.")
     return 0
-  print(f"Installing Pool {version} with pip...", flush=True)
+  print(f"Installing Pool {version} from GitHub Releases...", flush=True)
   try:
     result = install_release(release)
   except (OSError, ValueError) as error:

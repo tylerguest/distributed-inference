@@ -50,8 +50,7 @@ class TestNodeConfiguration(unittest.TestCase):
       pid_path = Path(temporary) / "node.pid"
       args = argparse.Namespace(range_index=1, gguf=Path("model.gguf"), manifest=None, host="0.0.0.0", port=None,
                                 node_id="node-b", device=None, gpu=True, gpu_contribution_mib=1024,
-                                gpu_contribution_bytes=None, tls_ca=None,
-                                tls_cert=None, tls_key=None, allow_insecure_lan=True)
+                                tls_ca=None, tls_cert=None, tls_key=None, allow_insecure_lan=True)
       with patch("pool.cli._config_path", return_value=config_path), patch("pool.cli._pid_path", return_value=pid_path), \
           patch("pool.cli._running_node", return_value=None), patch("pool.cli.start_notifier"), \
           patch("pool.node.main", return_value=0) as node_main:

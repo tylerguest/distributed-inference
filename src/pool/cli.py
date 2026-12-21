@@ -100,7 +100,7 @@ def _start(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     settings = _read_config()
   except (OSError, ValueError) as error:
     parser.error(str(error))
-  supplied = {field: getattr(args, field) for field in NODE_FIELDS if getattr(args, field) is not None}
+  supplied = {field: getattr(args, field, None) for field in NODE_FIELDS if getattr(args, field, None) is not None}
   if args.gpu:
     if args.device is not None:
       parser.error("choose either --gpu or --device")

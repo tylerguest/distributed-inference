@@ -90,6 +90,19 @@ FP16-equivalent estimate, and KV budget. PSS apportions shared pages across proc
 `--verify-failures` to force a socket timeout and retry, cancel a timed-out call, exercise the one-connection backlog under concurrent health traffic,
 stop a worker during a request, and rerun on a replacement worker.
 
+## OpenAI-compatible Pool gateway
+
+Start the local two-worker API with:
+
+```bash
+python3 -u -m pool.gateway --host 127.0.0.1 --port 8001
+```
+
+It serves `GET /v1/models`, non-streaming `POST /v1/chat/completions`, and streamed SSE chat completions. The model's GGUF chat template and tokenizer
+format messages before they enter the worker route. This first slice accepts text messages, greedy `temperature: 0`, and one active completion; unsupported
+sampling and tool parameters return structured errors. It caps request bodies at 1 MiB and returns HTTP 429 while the single route is busy. Jinja2 must be
+installed in the active virtual environment.
+
 ## Code style
 
 Python follows tinygrad's 2-space indentation, 150-character line limit, and compact blank-line style: one blank line between top-level blocks and no trailing blank line. Run `ruff check .` before committing; keep this spacing when editing because Ruff's formatter expands top-level separation.

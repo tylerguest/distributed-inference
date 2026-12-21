@@ -16,6 +16,7 @@ from pool.node import (
   _encode_call,
   _encode_open,
   _encode_step,
+  _stage_timings,
 )
 from pool.protocol import (
   MAX_SESSION_NS,
@@ -374,6 +375,10 @@ class TestPeerForwarding(unittest.TestCase):
     self.assertEqual(first_result.index, 0)
     self.assertEqual(first_result.next_position, 2)
     self.assertEqual(first_result.payload, Payload("float32", (1, 8), pack("<8f", *[6.5 + i for i in range(8)])))
+    self.assertEqual([timing.range_id for timing in first_result.stage_timings], ["first", "final"])
+    self.assertEqual([(timing.input_bytes, timing.output_bytes) for timing in first_result.stage_timings], [(8, 16), (16, 32)])
+    self.assertTrue(all(timing.service_ms >= 0 for timing in first_result.stage_timings))
+    self.assertGreaterEqual(first_result.stage_timings[0].downstream_rtt_ms, first_result.stage_timings[1].service_ms)
     self.assertEqual(self.inputs, [Payload("float32", (1, 2, 2), pack("<4f", 2.0, 2.5, 3.0, 3.5))])
     self.assertEqual(self.events, [("a", 0, 0, "prefill"), ("b", 0, 0, "prefill")])
 
@@ -399,6 +404,12 @@ class TestPeerForwarding(unittest.TestCase):
         ("b", 1, 2, "decode"),
       ],
     )
+
+  def test_invalid_optional_stage_timing_metadata_is_ignored(self):
+    timing = {"node_id": "node-a", "range_id": "first", "service_ms": float("nan"), "downstream_rtt_ms": 1.0,
+      "input_bytes": 8, "output_bytes": 16}
+    self.assertEqual(_stage_timings([timing]), ())
+    self.assertEqual(_stage_timings([timing, None]), ())
 
   def test_gateway_and_peer_connections_are_reused_across_decode_steps(self):
     from pool.node import _connect
@@ -444,6 +455,7 @@ class TestPeerForwarding(unittest.TestCase):
     )
     self.assertEqual([(event.operation, event.step, event.position) for event in stages], [("prefill", 0, 0), ("decode", 1, 2)])
     self.assertEqual([event.scope for event in stages], ["route", "route"])
+    self.assertEqual([len(event.stage_timings) for event in stages], [2, 2])
     self.assertEqual([worker.health().active_sessions for worker in self.workers], [0, 0])
     self.assertTrue(all(not client._session_connections for client in self.clients))
     self.assertFalse(self.servers[0]._downstream)

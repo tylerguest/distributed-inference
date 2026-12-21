@@ -16,8 +16,8 @@ from tinygrad.llm.gguf import gguf_parse, gguf_shard
 from tinygrad.llm.model import Linear, Transformer, TransformerBlock, TransformerConfig
 
 from pool.protocol import (
-  ITEM_BYTES, OpenSession, Payload, SessionRef, StageAddress, StageError, StageSpec, StageWorker, Step, StepCall,
-  reserve_route,
+  ITEM_BYTES, OpenSession, Payload, SessionRef, StageAddress, StageError, StageSpec, StageTiming, StageWorker, Step,
+  StepCall, reserve_route,
 )
 
 WeightEntry = tuple[Tensor, tuple[int, ...], int]
@@ -158,6 +158,7 @@ class StageEvent:
   output_shape: tuple[int, ...]
   elapsed_ms: float
   scope: str = "stage"
+  stage_timings: tuple[StageTiming, ...] = ()
 
 def _tensor(payload: Payload, device: str = "CPU") -> Tensor:
   dtype = {"int32": dtypes.int32, "float16": dtypes.half, "float32": dtypes.float32}[payload.dtype]
@@ -251,7 +252,7 @@ class InProcessCoordinator:
           payload = result.payload
           if on_event is not None:
             on_event(StageEvent(operation, refs[-1].stage.range_id, index, position, expected_position,
-                                payload.shape, elapsed_ms, "route"))
+                                payload.shape, elapsed_ms, "route", result.stage_timings))
         else:
           for worker, ref in zip(self.workers, refs):
             start = monotonic_ns()

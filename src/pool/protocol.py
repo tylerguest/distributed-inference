@@ -88,12 +88,22 @@ class StepCall:
   deadline_ns: int
 
 @dataclass(frozen=True)
+class StageTiming:
+  node_id: str
+  range_id: str
+  service_ms: float
+  downstream_rtt_ms: float
+  input_bytes: int
+  output_bytes: int
+
+@dataclass(frozen=True)
 class StepResult:
   ref: SessionRef
   index: int
   next_position: int
   payload: Payload
   replayed: bool = False
+  stage_timings: tuple[StageTiming, ...] = ()
 
 @dataclass(frozen=True)
 class WorkerHealth:

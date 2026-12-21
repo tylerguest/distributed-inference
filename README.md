@@ -157,6 +157,26 @@ The gateway writes the two-node route, then prints local and LAN dashboard URLs 
 This development command serves the dashboard and inference API on the LAN without encryption, so use it only on a trusted network. Tailscale and
 certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or route repair.
 
+### Benchmark a live two-node route
+
+Use the route benchmark to separate first-token latency, steady decode throughput, session/coordinator overhead, worker service time, and payload volume.
+It uses the active `.node-certs/lan-route.json`, formats the prompt with the same GGUF chat template as the gateway, and ignores EOS so each sample
+generates the requested number of tokens:
+
+```bash
+.venv/bin/python scripts/benchmark_route.py --allow-insecure-lan --tokens 8 --warmup 1 --repeats 5 \
+  --reference-device CUDA:PTX --json-output /tmp/pool-route-benchmark.json
+```
+
+The first sample exposes startup or JIT effects; warmups are excluded from the steady-state summary. The lightweight session-health probe is a control-plane
+round trip, not an inference latency measurement. Stage timing and activation-byte totals appear after both nodes run code that reports those optional timing fields;
+older node processes remain compatible but report those details as unavailable until their owner updates and restarts them. The estimated inter-node residual
+still includes protocol and server overhead, so it is not a pure network ping. Compare fixed prompts, token counts, warmup counts, and hardware allocations
+when comparing changes. The command never changes or restarts the owner-run nodes.
+`--reference-device CUDA:PTX` adds a single all-block tinygrad worker on one local GPU. It uses the same range loader and JIT path, but no LAN RPC, so it
+shows the cost and speed of running this model on one device. Model loading is reported separately from generation samples. Omit this option or use `CPU`
+if the gateway computer has no suitable accelerator.
+
 ### Owner-controlled updates
 
 The node checks the public Pool `main` branch in the background and prints a notice when a newer commit is available. The check does not affect inference,

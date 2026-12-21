@@ -4,7 +4,7 @@ import argparse
 from dataclasses import asdict, replace
 import ipaddress
 import json
-from math import prod
+from math import isfinite, prod
 import os
 from pathlib import Path
 import socket
@@ -17,8 +17,8 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from pool.protocol import (
-  MAX_SESSION_NS, NodeEndpoint, OpenSession, Payload, SessionRef, StageError, StageSpec, StageWorker, Step, StepCall,
-  StepResult, WorkerHealth,
+  MAX_SESSION_NS, NodeEndpoint, OpenSession, Payload, SessionRef, StageError, StageSpec, StageTiming, StageWorker, Step,
+  StepCall, StepResult, WorkerHealth,
 )
 from pool.worker import (
   _metadata_payload, _metadata_ref, _payload, _recv, _ref, _send, _spec, nvidia_memory_usage, process_memory_usage,
@@ -131,6 +131,24 @@ def _result_metadata(result: StepResult) -> dict[str, Any]:
 def _result(value: dict[str, Any], data: bytes) -> StepResult:
   return StepResult(_ref(value["ref"]), value["index"], value["next_position"], _payload(value["payload"], data),
                     value.get("replayed", False))
+
+def _stage_timings(value: Any) -> tuple[StageTiming, ...]:
+  if not isinstance(value, list):
+    return ()
+  try:
+    if any(not isinstance(item, dict) for item in value):
+      return ()
+    timings = tuple(StageTiming(**item) for item in value)
+    if any(not isinstance(item.node_id, str) or not isinstance(item.range_id, str) or
+           type(item.service_ms) not in (int, float) or not isfinite(item.service_ms) or item.service_ms < 0 or
+           type(item.downstream_rtt_ms) not in (int, float) or not isfinite(item.downstream_rtt_ms) or
+           item.downstream_rtt_ms < 0 or
+           type(item.input_bytes) is not int or item.input_bytes < 0 or
+           type(item.output_bytes) is not int or item.output_bytes < 0 for item in timings):
+      return ()
+    return timings
+  except (TypeError, ValueError):
+    return ()
 
 def _stage_gpu_minimum(manifest: dict[str, Any], spec: StageSpec) -> int:
   architecture = manifest["architecture"]
@@ -290,7 +308,7 @@ class NodeServer:
     self.endpoint = NodeEndpoint(bound_host, bound_port, self.node_id)
 
   def _forward(self, endpoint: NodeEndpoint, call: StepCall, payload: Payload,
-               remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
+               remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) -> tuple[StepResult, tuple[StageTiming, ...]]:
     step = Step(call.ref, call.index, call.position, call.operation, payload, call.deadline_ns)
     metadata = {"op": "chain", "step": _encode_step(step), "hops": [_encode_call(peer, next_call) for peer, next_call in remaining]}
     key = (call.ref.request_id, call.ref.session_id, call.ref.route_epoch)
@@ -304,7 +322,7 @@ class NodeServer:
       else:
         connection = cached[1]
     response, data = connection.request(metadata, payload.data)
-    return _result(response["result"], data)
+    return _result(response["result"], data), _stage_timings(response.get("stage_timings"))
 
   def _close_downstream(self, ref: SessionRef) -> None:
     key = (ref.request_id, ref.session_id, ref.route_epoch)
@@ -466,15 +484,26 @@ class NodeServer:
           if session_expiry <= monotonic_ns():
             raise StageError("SESSION_UNAVAILABLE", "node session lease has expired")
           step = replace(step, deadline_ns=min(step.deadline_ns, session_expiry))
+        service_start = monotonic_ns()
         with self._worker_lock:
           result = self.worker.step(step)
+        timing = StageTiming(self.node_id, self.worker.spec.address.range_id,
+                             (monotonic_ns() - service_start) / 1_000_000, 0.0, len(step.payload.data),
+                             len(result.payload.data))
         hops = request.get("hops", []) if operation == "chain" else []
         if not isinstance(hops, list) or len(hops) > MAX_CHAIN_HOPS:
           raise StageError("INVALID_ROUTE", f"route can contain at most {MAX_CHAIN_HOPS} downstream nodes")
         if hops:
           endpoint, call = _decode_call(hops[0])
-          result = self._forward(endpoint, call, result.payload, tuple(_decode_call(hop) for hop in hops[1:]))
-        self._respond(connection, {"result": _result_metadata(result)}, result.payload.data)
+          downstream_start = monotonic_ns()
+          result, downstream_timings = self._forward(endpoint, call, result.payload,
+                                                     tuple(_decode_call(hop) for hop in hops[1:]))
+          timing = replace(timing, downstream_rtt_ms=(monotonic_ns() - downstream_start) / 1_000_000)
+        else:
+          downstream_timings = ()
+        timings = (timing, *downstream_timings)
+        self._respond(connection, {"result": _result_metadata(result),
+                                   "stage_timings": [asdict(item) for item in timings]}, result.payload.data)
         return True
       if operation in ("close", "cancel"):
         ref = _ref(request["ref"])
@@ -746,14 +775,14 @@ class NodeClient:
 
   def step(self, request: Step) -> StepResult:
     response, data = self._session_rpc(request.ref, {"op": "step", "step": _encode_step(request)}, request.payload.data)
-    return _result(response["result"], data)
+    return replace(_result(response["result"], data), stage_timings=_stage_timings(response.get("stage_timings")))
 
   def forward_step(self, request: Step, hops: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
     if len(hops) > MAX_CHAIN_HOPS:
       raise ValueError(f"route can contain at most {MAX_CHAIN_HOPS} downstream nodes")
     metadata = {"op": "chain", "step": _encode_step(request), "hops": [_encode_call(endpoint, call) for endpoint, call in hops]}
     response, data = self._session_rpc(request.ref, metadata, request.payload.data)
-    return _result(response["result"], data)
+    return replace(_result(response["result"], data), stage_timings=_stage_timings(response.get("stage_timings")))
 
   def close_session(self, ref: SessionRef) -> None:
     try:

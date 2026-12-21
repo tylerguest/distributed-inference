@@ -3,7 +3,7 @@
 import argparse
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -396,7 +396,8 @@ class PoolGateway:
     with self._status_lock:
       self._last_stage_events[event.range_id] = {"operation": event.operation, "step": event.step, "position": event.position,
         "next_position": event.next_position, "output_shape": event.output_shape,
-        "elapsed_ms": round(event.elapsed_ms, 2), "scope": event.scope}
+        "elapsed_ms": round(event.elapsed_ms, 2), "scope": event.scope,
+        "stage_timings": [asdict(timing) for timing in event.stage_timings]}
 
   def admit_request(self) -> bool:
     if not self._route_lock.acquire(blocking=False):

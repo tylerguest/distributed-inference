@@ -14,7 +14,7 @@ Run module commands from the repository root with `PYTHONPATH=src`; this keeps t
 
 ## Current implementation slice
 
-The development and first distributed-proof model is **SmolLM2 135M Instruct Q8_0**, a small GGUF checkpoint suitable for CPU bring-up. The file is about 145 MB. The probe defaults to the CPU backend, delegates to tinygrad's own benchmark, and uses a sibling `../tinygrad` checkout automatically when present. The expected tinygrad branch and exact commit are recorded in [`tinygrad.lock`](tinygrad.lock); the probe rejects a different source-checkout commit. Pool now has local stage splitting, worker processes, a local API, and a manually configured direct P2P route for two nodes. A real second-PC LAN run is still needed to validate the network path. Qwen3 0.6B is deferred until this path works and hardware is available.
+The development and first distributed-proof model is **SmolLM2 135M Instruct Q8_0**, a small GGUF checkpoint suitable for CPU bring-up. The file is about 145 MB. The probe defaults to the CPU backend, delegates to tinygrad's own benchmark, and uses a sibling `../tinygrad` checkout automatically when present. The expected tinygrad branch and exact commit are recorded in [`tinygrad.lock`](tinygrad.lock); the probe rejects a different source-checkout commit. Pool now has local stage splitting, worker processes, a local API, and a manually configured direct P2P route that has been exercised across two PCs on a LAN. Qwen3 0.6B is deferred until this path is repeatable and hardware is available.
 
 ```bash
 python3 scripts/probe_model.py
@@ -123,12 +123,18 @@ git clone https://github.com/tylerguest/distributed-inference.git && cd distribu
 
 The script creates `.venv`, fetches and checks out Pool's pinned tinygrad revision, downloads SmolLM2 on first run, and starts range 1 as `node-b`. The Pool
 repository is private, so sign in to GitHub first. It prints the LAN IP and opens the node on the LAN. Each computer still needs the full GGUF file; each node
-loads only its assigned range.
-
-On the gateway computer, start range 0 in one terminal:
+loads only its assigned range. On a computer with a working NVIDIA driver, add `--gpu` to run that range on `CUDA:PTX`:
 
 ```bash
-./scripts/start_node.sh 0
+./scripts/start_node.sh 1 --gpu
+```
+
+The shortcut checks for `nvidia-smi` first. For another tinygrad backend, pass its name with `--device`, such as `--device CUDA:PTX`.
+
+On the gateway computer, start range 0 in one terminal. This example uses its NVIDIA GPU; omit `--gpu` to run on CPU:
+
+```bash
+./scripts/start_node.sh 0 --gpu
 ```
 
 Then start the gateway in another terminal, using the LAN IP printed by Node B:

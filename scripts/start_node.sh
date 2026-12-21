@@ -2,13 +2,55 @@
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
-  echo "Usage: $0 <range-index> [node options]" >&2
-  echo "Example: $0 1" >&2
+  echo "Usage: $0 <range-index> [--gpu | --device DEVICE] [node options]" >&2
+  echo "Example: $0 1 --gpu" >&2
   exit 2
 fi
 
 range_index="$1"
 shift
+gpu_requested=0
+device_requested=0
+node_options=()
+while (($#)); do
+  case "$1" in
+    --gpu)
+      gpu_requested=1
+      shift
+      ;;
+    --device)
+      if (($# < 2)); then
+        echo "--device needs a tinygrad device name, such as CUDA:PTX." >&2
+        exit 2
+      fi
+      device_requested=1
+      node_options+=("$1" "$2")
+      shift 2
+      ;;
+    --device=*)
+      device_requested=1
+      node_options+=("$1")
+      shift
+      ;;
+    *)
+      node_options+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if ((gpu_requested && device_requested)); then
+  echo "Choose either --gpu or --device, not both." >&2
+  exit 2
+fi
+if ((gpu_requested)); then
+  if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+    echo "--gpu needs a working NVIDIA driver and nvidia-smi on this computer." >&2
+    exit 1
+  fi
+  node_options+=(--device CUDA:PTX)
+fi
+
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 tinygrad_dir="${root%/*}/tinygrad"
 venv="$root/.venv"
@@ -92,4 +134,4 @@ else
 fi
 
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
-exec "$venv/bin/python" -u -m pool.node serve --range-index "$range_index" "${node_args[@]}" "$@"
+exec "$venv/bin/python" -u -m pool.node serve --range-index "$range_index" "${node_args[@]}" "${node_options[@]}"

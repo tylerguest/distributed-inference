@@ -4,7 +4,7 @@ Pool is a peer-to-peer inference project inspired by Petals. Volunteer workers h
 
 ## Current implementation slice
 
-The first code slice is a single-machine feasibility probe using **SmolLM2 135M Instruct Q8_0**, a small GGUF checkpoint suitable for CPU bring-up. The file is about 145 MB. The probe defaults to the CPU backend, delegates to tinygrad's own benchmark, and uses a sibling `../tinygrad` checkout automatically when present. The expected tinygrad branch and exact commit are recorded in [`tinygrad.lock`](tinygrad.lock); the probe rejects a different source-checkout commit. This only exercises local load, prefill, and decode; Qwen3 0.6B remains the planned multi-machine proof model.
+The development and first distributed-proof model is **SmolLM2 135M Instruct Q8_0**, a small GGUF checkpoint suitable for CPU bring-up. The file is about 145 MB. The probe defaults to the CPU backend, delegates to tinygrad's own benchmark, and uses a sibling `../tinygrad` checkout automatically when present. The expected tinygrad branch and exact commit are recorded in [`tinygrad.lock`](tinygrad.lock); the probe rejects a different source-checkout commit. This first proves local load, prefill, and decode; distributed proof will add layer splitting, worker processes, and a multi-machine route. Qwen3 0.6B is deferred until this path works and hardware is available.
 
 ```bash
 python3 scripts/probe_model.py
@@ -32,8 +32,65 @@ To start tinygrad's OpenAI-compatible chat server on localhost:
 
 It serves `/v1/models` and `/v1/chat/completions` on `http://127.0.0.1:8000`. Press Ctrl+C to stop it.
 
+## First distributed model manifest
+
+The [SmolLM2 manifest](manifests/smollm2-135m-instruct-q8_0.json) records the pinned GGUF and splits its 30 blocks into two CPU ranges, `[0, 15)` and
+`[15, 30)`. The first range uses the token embeddings. The final range uses those same weights for the output projection, plus the final normalization.
+Both budgets include the shared tensor. The weight and KV figures are estimates; the loopback demo reports process memory after loading and after inference.
+
+```bash
+python3 scripts/check_model_manifest.py /path/to/SmolLM2-135M-Instruct-Q8_0.gguf
+```
+
+The checker verifies the versions, range coverage, and artifact. Its reported SHA-256 identifies the exact manifest file bytes.
+
+## Stage protocol demo
+
+From the repository root, run:
+
+```bash
+python3 -u -m pool.demo_stage_protocol
+```
+
+The demo uses the two SmolLM2 ranges with synthetic tensors. It prints each applied step, a retry after a simulated lost reply, rejected requests, and
+reservation cleanup. The [protocol types and fake worker](pool/stage_protocol.py) run in one process without loading weights.
+
+A session binds the protocol version, manifest digest, range, worker instance, request ID, session ID, and route epoch. Step 0 prefills the prompt.
+Each following step decodes one token per sequence at the worker's last applied position. The most recent step retains its input and reply so the same
+request can be retried idempotently. If its result is gone, the caller must rebuild the session with a fresh ID. Closing, cancelling, or expiring the
+session releases its KV reservation. The fake worker uses its own monotonic clock for deadlines. A future transport must translate relative time budgets
+into that worker's clock.
+
+## CPU range comparison
+
+```bash
+python3 -u -m pool.compare_ranges /path/to/SmolLM2-135M-Instruct-Q8_0.gguf
+```
+
+If the GGUF is in the default tinygrad download cache, the path can be omitted. The command verifies the file and tinygrad pin, runs the two ranges with
+independent KV caches, and compares all last-position logits and the greedy token against the stock full-model loader. Both paths receive the same token
+history. Use `--prompt 'The capital of France is'` to compare a text input. The stage boundary retains float32 hidden states in this local comparison.
+The printed weight sizes count packed GGUF tensors selected by each loader. These counts do not include runtime buffers or KV cache.
+
+## In-process inference
+
+```bash
+python3 -u -m pool.demo_coordinator --prompt 'The capital of France is' --max-new-tokens 5
+```
+
+The coordinator sends prefill and decode steps to two local tinygrad workers through the stage protocol. Each stage prints its position, output shape, and
+elapsed time. The final stage returns logits for greedy sampling at the coordinator. Each request gets fresh KV state while the ranges share their loaded
+weights across sessions. Close a partially consumed `generate()` iterator to cancel and release both reservations.
+
+## Loopback worker demo
+
+Run `python3 -u -m pool.demo_loopback` to compare the in-process route with two spawned CPU workers over localhost TCP. The demo reports token IDs,
+per-stage times, worker process RSS and peak RSS, and a separate full-model process peak RSS. RSS includes Python, runtime allocations and mapped pages.
+It is a process-level measurement and does not isolate model weights or KV memory. Add `--verify-failures` to force a socket timeout during a stage call,
+check same-step replay, cancel a timed-out call, stop a worker during a request, and rerun on a replacement worker.
+
 ## Code style
 
 Python follows tinygrad's 2-space indentation, 150-character line limit, and compact blank-line style: one blank line between top-level blocks and no trailing blank line. Run `ruff check .` before committing; keep this spacing when editing because Ruff's formatter expands top-level separation.
 
-Detailed design notes, architecture pages, and the staged roadmap are in the local `roadmap/` directory. That directory is intentionally ignored by this implementation repository.
+Start with the [central architecture overview and complete roadmap](roadmap/architecture-and-roadmap.md). Supporting paper and repository reviews, architecture pages, and planning artifacts are in `roadmap/`; that directory is intentionally ignored by this implementation repository.

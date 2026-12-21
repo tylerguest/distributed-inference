@@ -1,0 +1,160 @@
+{
+  "manifest_version": 1,
+  "worker_protocol_version": 1,
+  "model_id": "smollm2-135m-instruct-q8_0",
+  "artifact": {
+    "url": "https://huggingface.co/lmstudio-community/SmolLM2-135M-Instruct-GGUF/resolve/b9a82130400d025dd4b52aa03e3542e4be36cc30/SmolLM2-135M-Instruct-Q8_0.gguf",
+    "revision": "b9a82130400d025dd4b52aa03e3542e4be36cc30",
+    "sha256": "40f7094960b6ede829145d102ca79451b364b27d9d8694d4406e002024cff357",
+    "file_bytes": 144811072,
+    "format": "GGUF",
+    "quantization": "Q8_0",
+    "declared_license": "apache-2.0"
+  },
+  "tinygrad_commit": "df612c65cf4d501e8aecb664144c0277926bb266",
+  "architecture": {
+    "type": "llama",
+    "block_count": 30,
+    "hidden_size": 576,
+    "feed_forward_size": 1536,
+    "attention_heads": 9,
+    "kv_heads": 3,
+    "head_dim": 64,
+    "context_length": 8192,
+    "rope_dim": 64,
+    "rope_freq_base": 100000.0,
+    "rms_norm_epsilon": 9.999999747378752e-06
+  },
+  "tokenizer": {
+    "model": "gpt2",
+    "preset": "smollm",
+    "vocab_size": 49152,
+    "add_bos": false,
+    "bos_id": 1,
+    "eos_id": 2,
+    "pad_id": 2,
+    "chat_template": "{% for message in messages %}{% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n' }}{% endif %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+  },
+  "block_tensors": {
+    "attn_k.weight": {
+      "shape": [
+        192,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 117504
+    },
+    "attn_norm.weight": {
+      "shape": [
+        576
+      ],
+      "ggml_type": 0,
+      "stored_bytes": 2304
+    },
+    "attn_output.weight": {
+      "shape": [
+        576,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 352512
+    },
+    "attn_q.weight": {
+      "shape": [
+        576,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 352512
+    },
+    "attn_v.weight": {
+      "shape": [
+        192,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 117504
+    },
+    "ffn_down.weight": {
+      "shape": [
+        576,
+        1536
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 940032
+    },
+    "ffn_gate.weight": {
+      "shape": [
+        1536,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 940032
+    },
+    "ffn_norm.weight": {
+      "shape": [
+        576
+      ],
+      "ggml_type": 0,
+      "stored_bytes": 2304
+    },
+    "ffn_up.weight": {
+      "shape": [
+        1536,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 940032
+    }
+  },
+  "global_tensors": {
+    "output_norm.weight": {
+      "shape": [
+        576
+      ],
+      "ggml_type": 0,
+      "stored_bytes": 2304
+    },
+    "token_embd.weight": {
+      "shape": [
+        49152,
+        576
+      ],
+      "ggml_type": 8,
+      "stored_bytes": 30081024
+    }
+  },
+  "tensor_aliases": {
+    "output.weight": "token_embd.weight"
+  },
+  "proof": {
+    "device": "CPU",
+    "batch_size": 1,
+    "max_context": 1024,
+    "ranges": [
+      {
+        "id": "first",
+        "start_block": 0,
+        "end_block_exclusive": 15,
+        "global_tensors": [
+          "token_embd.weight"
+        ],
+        "stored_weight_bytes": 86552064,
+        "fp16_weight_bytes": 162825984,
+        "fp16_kv_bytes": 11796480
+      },
+      {
+        "id": "final",
+        "start_block": 15,
+        "end_block_exclusive": 30,
+        "global_tensors": [
+          "output_norm.weight",
+          "output.weight"
+        ],
+        "stored_weight_bytes": 86554368,
+        "fp16_weight_bytes": 162827136,
+        "fp16_kv_bytes": 11796480
+      }
+    ]
+  }
+}

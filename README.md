@@ -143,9 +143,9 @@ Then start the gateway in another terminal, using the LAN IP printed by Node B:
 ./scripts/start_lan_gateway.sh 192.168.4.37
 ```
 
-The gateway writes the two-node route and opens the dashboard on port 8002. This development command sends inference data without encryption, so use it only on
-a trusted LAN. Tailscale and certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or
-route repair.
+The gateway writes the two-node route, then prints local and LAN dashboard URLs on port 8002. Open the LAN URL from either computer on the Wi-Fi network.
+This development command serves the dashboard and inference API on the LAN without encryption, so use it only on a trusted network. Tailscale and
+certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or route repair.
 
 ## OpenAI-compatible Pool gateway
 

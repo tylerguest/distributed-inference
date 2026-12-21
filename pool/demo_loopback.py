@@ -134,12 +134,16 @@ def main() -> int:
   parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
   parser.add_argument("--prompt", default="The capital of France is")
   parser.add_argument("--max-new-tokens", type=int, default=5)
+  parser.add_argument("--shards", type=int, default=2, help="number of contiguous CPU worker ranges (up to one per block)")
   parser.add_argument("--verify-failures", action="store_true", help="stop a worker mid-request, then rerun on a replacement")
   parser.add_argument("--full-model-reference", action="store_true", help=argparse.SUPPRESS)
   parser.add_argument("--stage4-reference", action="store_true", help=argparse.SUPPRESS)
   args = parser.parse_args()
   if args.max_new_tokens < 1:
     parser.error("--max-new-tokens must be positive")
+  block_count = json.loads(args.manifest.read_text())["architecture"]["block_count"]
+  if not 1 <= args.shards <= block_count:
+    parser.error(f"--shards must be between 1 and the model's {block_count} blocks")
   os.environ["DEV"] = "CPU"
   digest = check_manifest(args.manifest, args.gguf)
   manifest = json.loads(args.manifest.read_text())
@@ -170,13 +174,16 @@ def main() -> int:
   print(f"gateway PID={os.getpid()} after stage 4 reference | {process_memory_usage(os.getpid())}", flush=True)
   with ExitStack() as stack:
     workers = []
-    specs = cpu_specs(manifest, digest)
-    for spec, model_range in zip(specs, manifest["proof"]["ranges"]):
+    specs = cpu_specs(manifest, digest, args.shards)
+    print(f"starting {len(specs)} worker processes for {block_count} transformer blocks", flush=True)
+    for spec in specs:
       kv_budget = spec.kv_bytes_per_token * spec.max_context
-      if kv_budget != model_range["fp16_kv_bytes"]:
-        raise RuntimeError(f"{spec.address.range_id} KV budget disagrees with the manifest")
-      print(f"range {spec.address.range_id}: Q8 bytes={model_range['stored_weight_bytes']:,}, "
-            f"FP16-equivalent bytes={model_range['fp16_weight_bytes']:,}, full-context KV bytes={kv_budget:,}", flush=True)
+      expected_kv_budget = (spec.end_block - spec.start_block) * 2 * manifest["architecture"]["kv_heads"] * \
+        manifest["architecture"]["head_dim"] * 2 * spec.max_context
+      if kv_budget != expected_kv_budget:
+        raise RuntimeError(f"{spec.address.range_id} KV budget disagrees with the model architecture")
+      print(f"range {spec.address.range_id}: blocks=[{spec.start_block},{spec.end_block}), "
+            f"full-context KV bytes={kv_budget:,}", flush=True)
       worker = start_worker(args.gguf, spec)
       stack.callback(worker.shutdown)
       workers.append(worker)
@@ -187,7 +194,8 @@ def main() -> int:
       print(f"  {event.operation:<7} step={event.step} {event.range_id:<6} pos={event.position}->{event.next_position} "
             f"shape={event.output_shape} elapsed={event.elapsed_ms:.1f}ms", flush=True)
 
-    with ProcessMemorySampler([os.getpid(), *(worker.pid for worker in workers)]) as memory_samples:
+    sample_interval = 0.1 if len(workers) > 8 else 0.02
+    with ProcessMemorySampler([os.getpid(), *(worker.pid for worker in workers)], sample_interval) as memory_samples:
       ready_pss = memory_samples.sum_at(0, "pss_bytes")
       output = list(route.generate(prompt, args.max_new_tokens, on_event=trace, stop_token_id=tokenizer.eos_id))
     print(f"stage 5 tokens: {output}", flush=True)
@@ -246,7 +254,7 @@ def main() -> int:
 
       stream = route.generate(prompt, args.max_new_tokens, on_event=trace, stop_token_id=tokenizer.eos_id)
       committed = next(stream)
-      failed_worker = workers[1]
+      failed_worker = workers[-1]
       failed_worker._process.terminate()
       failed_worker._process.join(timeout=5)
       print(f"fault injection: stopped final worker after committed token {committed}", flush=True)
@@ -263,7 +271,8 @@ def main() -> int:
         raise RuntimeError("worker failure did not release the surviving range session")
       replacement = start_worker(args.gguf, failed_worker.spec)
       stack.callback(replacement.shutdown)
-      resumed = InProcessCoordinator((workers[0], replacement))
+      replacement_workers = (*workers[:-1], replacement)
+      resumed = InProcessCoordinator(replacement_workers)
       recovered = list(resumed.generate(prompt, args.max_new_tokens, stop_token_id=tokenizer.eos_id))
       if recovered != expected:
         raise RuntimeError("fresh route after worker restart differs from stage 4")

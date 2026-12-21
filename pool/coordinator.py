@@ -44,7 +44,12 @@ def _cpu_worker(model: ModelRange, spec: StageSpec) -> StageWorker:
   return worker
 
 class InProcessCoordinator:
-  def __init__(self, workers: tuple[StageWorker, StageWorker]):
+  def __init__(self, workers: tuple[StageWorker, ...]):
+    if not workers or workers[0].spec.input_kind != "tokens" or workers[-1].spec.output_kind != "logits":
+      raise ValueError("a route must start with token input and end with logits output")
+    for left, right in zip(workers, workers[1:]):
+      if left.spec.end_block != right.spec.start_block or left.spec.output_kind != right.spec.input_kind:
+        raise ValueError("route stages must be adjacent and have matching payload types")
     self.workers = workers
     self.max_context = min(worker.spec.max_context for worker in workers)
 
@@ -88,28 +93,40 @@ class InProcessCoordinator:
         if token == stop_token_id:
           return
 
-def cpu_specs(manifest: dict, manifest_digest: str) -> tuple[StageSpec, StageSpec]:
-  """Build the fixed two-range route from the verified manifest."""
+def cpu_specs(manifest: dict, manifest_digest: str, shard_count: int | None = None) -> tuple[StageSpec, ...]:
+  """Build contiguous CPU ranges from the verified model profile."""
   if byteorder != "little":
     raise RuntimeError("the local CPU tensor adapter requires little-endian encoding")
   arch, proof = manifest["architecture"], manifest["proof"]
   stages = proof["ranges"]
-  if len(stages) != 2 or stages[0]["end_block_exclusive"] != stages[1]["start_block"]:
-    raise ValueError("the coordinator requires two adjacent ranges")
-  boundaries = (stages[0]["start_block"], stages[1]["start_block"], stages[1]["end_block_exclusive"])
+  block_count = arch["block_count"]
+  if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= block_count):
+    raise ValueError(f"shard count must be between 1 and {block_count}")
+  if shard_count is None or shard_count == len(stages):
+    ranges = [(stage["start_block"], stage["end_block_exclusive"], stage["id"]) for stage in stages]
+  else:
+    boundaries = tuple(index * block_count // shard_count for index in range(shard_count + 1))
+    ranges = [(start, end, f"layer-{index:02d}") for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]))]
+  if not ranges or ranges[0][0] != 0 or ranges[-1][1] != block_count:
+    raise ValueError("worker ranges must cover every model block")
+  if any(start >= end or end != following_start for (start, end, _), (following_start, _, _) in zip(ranges, ranges[1:])):
+    raise ValueError("worker ranges must be adjacent and nonempty")
+
   def spec(index: int) -> StageSpec:
-    start, end = boundaries[index:index + 2]
+    start, end, range_id = ranges[index]
     kv_bytes_per_token = 2 * arch["kv_heads"] * arch["head_dim"] * 2  # FP16 key and value tensors
     return StageSpec(
-      StageAddress(manifest["worker_protocol_version"], manifest_digest, stages[index]["id"]), start, end,
-      "tokens" if index == 0 else "hidden", "hidden" if index == 0 else "logits", arch["hidden_size"],
+      StageAddress(manifest["worker_protocol_version"], manifest_digest, range_id), start, end,
+      "tokens" if index == 0 else "hidden", "logits" if index == len(ranges) - 1 else "hidden", arch["hidden_size"],
       manifest["tokenizer"]["vocab_size"], proof["max_context"], (end - start) * kv_bytes_per_token, "float32",
     )
 
-  return spec(0), spec(1)
+  return tuple(spec(index) for index in range(len(ranges)))
 
 def load_cpu_route(gguf: Path, manifest: dict, manifest_digest: str) -> InProcessCoordinator:
-  """Load both ranges from a manifest and artifact already verified by the caller."""
-  first_spec, final_spec = cpu_specs(manifest, manifest_digest)
-  first, final = load_ranges(gguf, (first_spec.start_block, first_spec.end_block, final_spec.end_block), first_spec.max_context)
-  return InProcessCoordinator((_cpu_worker(first, first_spec), _cpu_worker(final, final_spec)))
+  """Load the manifest's CPU ranges from an artifact already verified by the caller."""
+  specs = cpu_specs(manifest, manifest_digest)
+  boundaries = (specs[0].start_block, *(spec.end_block for spec in specs))
+  model_ranges = load_ranges(gguf, boundaries, specs[0].max_context)
+  workers = tuple(_cpu_worker(model_range, spec) for model_range, spec in zip(model_ranges, specs))
+  return InProcessCoordinator(workers)

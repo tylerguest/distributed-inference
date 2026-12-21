@@ -90,6 +90,10 @@ FP16-equivalent estimate, and KV budget. PSS apportions shared pages across proc
 `--verify-failures` to force a socket timeout and retry, cancel a timed-out call, exercise the one-connection backlog under concurrent health traffic,
 stop a worker during a request, and rerun on a replacement worker.
 
+Use `--shards N` to split the 30 transformer blocks into N contiguous worker ranges, up to one worker per block. For example,
+`python3 -u -m pool.demo_loopback --shards 30 --max-new-tokens 2 --prompt 'Hello'` starts 30 separate worker processes on this host and compares their
+greedy tokens with the two-range Stage 4 route. This checks process, protocol, and route fan-out; the workers still share one machine and loopback network.
+
 ## OpenAI-compatible Pool gateway
 
 Start the local two-worker API with:

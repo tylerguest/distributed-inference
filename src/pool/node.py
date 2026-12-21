@@ -144,7 +144,9 @@ def _stage_timings(value: Any) -> tuple[StageTiming, ...]:
            type(item.downstream_rtt_ms) not in (int, float) or not isfinite(item.downstream_rtt_ms) or
            item.downstream_rtt_ms < 0 or
            type(item.input_bytes) is not int or item.input_bytes < 0 or
-           type(item.output_bytes) is not int or item.output_bytes < 0 for item in timings):
+           type(item.output_bytes) is not int or item.output_bytes < 0 or
+           any(type(value) not in (int, float) or not isfinite(value) or value < 0 for value in
+               (item.downstream_connect_ms, item.downstream_send_ms, item.downstream_receive_ms)) for item in timings):
       return ()
     return timings
   except (TypeError, ValueError):
@@ -220,13 +222,25 @@ class _RPCConnection:
         pass
 
   def request(self, metadata: dict[str, Any], data: bytes = b"") -> tuple[dict[str, Any], bytes]:
+    response, payload, _, _, _ = self.request_timed(metadata, data)
+    return response, payload
+
+  def request_timed(self, metadata: dict[str, Any], data: bytes = b"") \
+      -> tuple[dict[str, Any], bytes, float, float, float]:
     with self._lock:
+      connect_ms = 0.0
       try:
         if self._connection is None:
+          started = monotonic_ns()
           self._connection = _connect(self.endpoint, self.tls_context, self.timeout, self.allow_insecure_lan)
+          connect_ms = (monotonic_ns() - started) / 1_000_000
         self._connection.settimeout(self.timeout)
+        started = monotonic_ns()
         _send(self._connection, metadata, data)
+        send_ms = (monotonic_ns() - started) / 1_000_000
+        started = monotonic_ns()
         response, payload = _recv(self._connection)
+        receive_ms = (monotonic_ns() - started) / 1_000_000
       except (OSError, TimeoutError, ssl.SSLError) as error:
         self._close()
         raise StageError("PEER_UNAVAILABLE", f"node {self.endpoint.node_id} at {self.endpoint.host}:"
@@ -234,7 +248,7 @@ class _RPCConnection:
       if not response.get("ok"):
         error = response.get("error", {})
         raise StageError(str(error.get("code", "REMOTE_ERROR")), str(error.get("message", "remote node failed")))
-      return response, payload
+      return response, payload, connect_ms, send_ms, receive_ms
 
   def close(self) -> None:
     with self._lock:
@@ -308,7 +322,8 @@ class NodeServer:
     self.endpoint = NodeEndpoint(bound_host, bound_port, self.node_id)
 
   def _forward(self, endpoint: NodeEndpoint, call: StepCall, payload: Payload,
-               remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) -> tuple[StepResult, tuple[StageTiming, ...]]:
+               remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) \
+      -> tuple[StepResult, tuple[StageTiming, ...], tuple[float, float, float]]:
     step = Step(call.ref, call.index, call.position, call.operation, payload, call.deadline_ns)
     metadata = {"op": "chain", "step": _encode_step(step), "hops": [_encode_call(peer, next_call) for peer, next_call in remaining]}
     key = (call.ref.request_id, call.ref.session_id, call.ref.route_epoch)
@@ -321,8 +336,9 @@ class NodeServer:
         self._downstream[key] = (endpoint, connection)
       else:
         connection = cached[1]
-    response, data = connection.request(metadata, payload.data)
-    return _result(response["result"], data), _stage_timings(response.get("stage_timings"))
+    response, data, connect_ms, send_ms, receive_ms = connection.request_timed(metadata, payload.data)
+    transport = (connect_ms, send_ms, receive_ms)
+    return _result(response["result"], data), _stage_timings(response.get("stage_timings")), transport
 
   def _close_downstream(self, ref: SessionRef) -> None:
     key = (ref.request_id, ref.session_id, ref.route_epoch)
@@ -496,9 +512,11 @@ class NodeServer:
         if hops:
           endpoint, call = _decode_call(hops[0])
           downstream_start = monotonic_ns()
-          result, downstream_timings = self._forward(endpoint, call, result.payload,
-                                                     tuple(_decode_call(hop) for hop in hops[1:]))
-          timing = replace(timing, downstream_rtt_ms=(monotonic_ns() - downstream_start) / 1_000_000)
+          result, downstream_timings, transport = self._forward(endpoint, call, result.payload,
+                                                                tuple(_decode_call(hop) for hop in hops[1:]))
+          timing = replace(timing, downstream_rtt_ms=(monotonic_ns() - downstream_start) / 1_000_000,
+                           downstream_connect_ms=transport[0], downstream_send_ms=transport[1],
+                           downstream_receive_ms=transport[2])
         else:
           downstream_timings = ()
         timings = (timing, *downstream_timings)

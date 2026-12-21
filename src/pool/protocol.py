@@ -95,6 +95,9 @@ class StageTiming:
   downstream_rtt_ms: float
   input_bytes: int
   output_bytes: int
+  downstream_connect_ms: float = 0.0
+  downstream_send_ms: float = 0.0
+  downstream_receive_ms: float = 0.0
 
 @dataclass(frozen=True)
 class StepResult:

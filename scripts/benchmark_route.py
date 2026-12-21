@@ -108,6 +108,11 @@ def _stage_analysis(runs: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[st
     for operation, timings in operations.items():
       report[range_id][operation] = {"samples": len(timings), "service_ms": summarize([timing.service_ms for timing in timings]),
         "downstream_rtt_ms": summarize([timing.downstream_rtt_ms for timing in timings]),
+        "downstream_transport_ms": {
+          "connect": summarize([timing.downstream_connect_ms for timing in timings if timing.downstream_rtt_ms > 0]),
+          "send": summarize([timing.downstream_send_ms for timing in timings if timing.downstream_rtt_ms > 0]),
+          "receive": summarize([timing.downstream_receive_ms for timing in timings if timing.downstream_rtt_ms > 0]),
+        },
         "input_bytes_per_step": summarize([float(timing.input_bytes) for timing in timings]),
         "output_bytes_per_step": summarize([float(timing.output_bytes) for timing in timings]),
         "total_input_bytes": sum(timing.input_bytes for timing in timings),
@@ -259,6 +264,10 @@ def _execute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         print(f"  {range_id} {operation}: service p50={timing['p50']:.2f} ms p95={timing['p95']:.2f} ms "
               f"input={values['total_input_bytes']:,} B output={values['total_output_bytes']:,} B "
               f"(samples={values['samples']})")
+      transport = values["downstream_transport_ms"]
+      if transport["send"]["count"]:
+        print(f"    downstream RPC: connect p50={transport['connect']['p50']:.2f} ms, "
+              f"send p50={transport['send']['p50']:.2f} ms, response wait p50={transport['receive']['p50']:.2f} ms")
     for operation in ("prefill", "decode"):
       _print_summary(f"estimated {operation} inter-node RPC residual (compute and protocol overhead included)",
                      peer_residuals.get(operation, []))

@@ -378,7 +378,13 @@ class TestPeerForwarding(unittest.TestCase):
     self.assertEqual([timing.range_id for timing in first_result.stage_timings], ["first", "final"])
     self.assertEqual([(timing.input_bytes, timing.output_bytes) for timing in first_result.stage_timings], [(8, 16), (16, 32)])
     self.assertTrue(all(timing.service_ms >= 0 for timing in first_result.stage_timings))
-    self.assertGreaterEqual(first_result.stage_timings[0].downstream_rtt_ms, first_result.stage_timings[1].service_ms)
+    first_timing = first_result.stage_timings[0]
+    self.assertGreaterEqual(first_timing.downstream_rtt_ms, first_result.stage_timings[1].service_ms)
+    self.assertGreaterEqual(first_timing.downstream_connect_ms, 0)
+    self.assertGreaterEqual(first_timing.downstream_send_ms, 0)
+    self.assertGreaterEqual(first_timing.downstream_receive_ms, 0)
+    self.assertLessEqual(first_timing.downstream_connect_ms + first_timing.downstream_send_ms +
+                         first_timing.downstream_receive_ms, first_timing.downstream_rtt_ms + 1.0)
     self.assertEqual(self.inputs, [Payload("float32", (1, 2, 2), pack("<4f", 2.0, 2.5, 3.0, 3.5))])
     self.assertEqual(self.events, [("a", 0, 0, "prefill"), ("b", 0, 0, "prefill")])
 
@@ -410,6 +416,8 @@ class TestPeerForwarding(unittest.TestCase):
       "input_bytes": 8, "output_bytes": 16}
     self.assertEqual(_stage_timings([timing]), ())
     self.assertEqual(_stage_timings([timing, None]), ())
+    valid = {**timing, "service_ms": 1.0, "downstream_send_ms": float("nan")}
+    self.assertEqual(_stage_timings([valid]), ())
 
   def test_gateway_and_peer_connections_are_reused_across_decode_steps(self):
     from pool.node import _connect

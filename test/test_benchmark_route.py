@@ -33,11 +33,14 @@ class TestBenchmarkStatistics(unittest.TestCase):
     self.assertIsNone(rate_ratio(5.0, 0.0))
 
   def test_stage_analysis_counts_compute_bytes_and_residuals(self):
-    stages = (StageTiming("node-a", "first", 2.0, 10.0, 4, 8), StageTiming("node-b", "final", 5.0, 0.0, 8, 16))
+    stages = (StageTiming("node-a", "first", 2.0, 10.0, 4, 8, 0.5, 0.75, 9.0),
+              StageTiming("node-b", "final", 5.0, 0.0, 8, 16))
     event = SimpleNamespace(operation="prefill", stage_timings=stages, elapsed_ms=16.0)
     report, peer, gateway = _stage_analysis([{"events": [event]}])
     self.assertEqual(report["first"]["prefill"]["total_input_bytes"], 4)
     self.assertEqual(report["final"]["prefill"]["total_output_bytes"], 16)
+    self.assertEqual(report["first"]["prefill"]["downstream_transport_ms"]["connect"]["p50"], 0.5)
+    self.assertEqual(report["first"]["prefill"]["downstream_transport_ms"]["send"]["p50"], 0.75)
     self.assertEqual(peer["prefill"], [5.0])
     self.assertEqual(gateway["prefill"], [4.0])
 

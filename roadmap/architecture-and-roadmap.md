@@ -384,15 +384,32 @@ Separate cold-start/setup time, session setup, prefill, steady-state decode, sta
 memory. Keep model, prompt, token count, device allocation, and warmup/repeat counts fixed when comparing changes. Treat single-chat latency and aggregate
 throughput for concurrent chats as separate objectives.
 
-The route benchmark currently measures the physical two-GPU route and a one-device CUDA:PTX reference with the same range loader/JIT path. Its latest baseline
-used a 38-token prompt, eight generated tokens, one warmup, and three measured requests. The two-node route measured about 3.59 tok/s overall, 8.25 tok/s over
-steady decode, and 1.36 s p50 to first token. The local all-block GPU reference measured about 4.79 tok/s overall and 10.74 tok/s over decode. The stage
-service medians were about 49.7 ms (Node A) and 56.5 ms (Node B) per decode call; the estimated inter-node residual was 9.5 ms. That residual includes
-protocol/server overhead, not only network latency. Three requests are a baseline, not a robust performance distribution.
+The route benchmark measures the physical two-GPU route and a one-device CUDA:PTX reference with the same range loader. On 2026-12-21, three fixed
+workloads used eight output tokens and the same user PCs; the 38-token workload had 20 measured requests, while the 33- and 172-token workloads had 10 each.
 
-The node protocol already reuses a session-scoped TCP/TLS connection. Profile before changing transport. Next, measure connection/session setup and cold startup
-separately, repeat steady-state runs enough to characterize variation, then optimize the measured critical path. Preserve the fewest feasible contiguous stages
-and balance their compute/link costs. Do not add GPUs or hops to a route that is slower than a local full-model worker when the model fits.
+| Prompt tokens | Requests | Two-node TTFT p50/p95 | Two-node decode p50 | Two-node overall p50 | Local GPU TTFT p50 | Local GPU decode p50 | Local/two-node decode ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 33 | 10 | 1.249 / 1.388 s | 8.27 tok/s | 3.73 tok/s | 0.968 s | 11.35 tok/s | 1.37x |
+| 38 | 20 | 1.335 / 1.409 s | 8.21 tok/s | 3.61 tok/s | 1.039 s | 10.60 tok/s | 1.29x |
+| 172 | 10 | 1.565 / 1.725 s | 7.91 tok/s | 3.23 tok/s | 1.222 s | 11.07 tok/s | 1.40x |
+
+The route is currently about 1.3x slower than the local one-GPU reference on these SmolLM2 workloads. For the 38-token workload, stage decode service
+medians were 51.9 ms (Node A) and 56.3 ms (Node B), with an estimated 9.0 ms inter-node residual and 0.6 ms gateway residual. Decode time is therefore
+mostly stage compute on this two-node pair; adding compression or changing transport before measuring the actual need is unlikely to remove the compute gap.
+
+The estimated prefill inter-node residual was 159 ms p50/233 ms p95 for the 38-token prompt and 146 ms p50/244 ms p95 for the 172-token prompt. The
+first-stage activation grew from about 88 KB to 396 KB, but the residual did not grow proportionally. It includes protocol/server work and must not be
+interpreted as pure link time or bandwidth. First samples on previously unseen workloads also showed TTFT around 6.6 s before later samples settled near
+1.2–1.7 s; worker process startup was not measured, and the cause of this first-use delay still needs an isolated test.
+
+The measurements are recorded in `/tmp/pool-route-benchmark-repeat20.json`, `/tmp/pool-route-benchmark-short.json`, and
+`/tmp/pool-route-benchmark-long.json`. The 10- and 20-request distributions are better evidence than the earlier three-run sample, but are still from one
+pair of PCs and a short fixed output; repeat on additional runs and hardware before treating them as general performance expectations.
+
+The node protocol already reuses a session-scoped TCP/TLS connection. The working tree now records downstream connect, send, and response-receive timing
+separately; regression tests pass, but the currently running first-range process predates that instrumentation. Restart that local node on the updated code,
+repeat the same prompts, then isolate first-use/JIT behavior, startup and session setup, and the large-prefill peer-call residual. Preserve the fewest feasible
+contiguous stages and balance their compute/link costs. Do not add GPUs or hops to a route that is slower than a local full-model worker when the model fits.
 
 **Gate:** a reproducible benchmark report separates startup, first-token and decode costs; every hot-path change shows before/after p50/p95 results and still
 matches the deterministic local reference. A speedup claim must state whether it improves one-chat latency or aggregate throughput.

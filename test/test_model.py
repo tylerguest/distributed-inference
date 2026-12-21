@@ -1,0 +1,60 @@
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from pool.model import add_tinygrad_path, ensure_model, tinygrad_requirement
+
+class TestModelDownload(unittest.TestCase):
+  def test_download_checks_pinned_size_and_hash_before_saving(self):
+    data = b"small test model"
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      manifest_path, model_path = root / "manifest.json", root / "cache" / "model.gguf"
+      manifest_path.write_text(json.dumps({"model_id": "test-model", "artifact": {
+        "url": "https://models.test/model.gguf", "file_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}}))
+      with patch("pool.model.urlopen", return_value=io.BytesIO(data)):
+        ensure_model(manifest_path, model_path)
+      self.assertEqual(model_path.read_bytes(), data)
+      self.assertFalse(model_path.with_suffix(".gguf.part").exists())
+
+  def test_bad_download_is_removed(self):
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      manifest_path, model_path = root / "manifest.json", root / "cache" / "model.gguf"
+      manifest_path.write_text(json.dumps({"model_id": "test-model", "artifact": {
+        "url": "https://models.test/model.gguf", "file_bytes": 5, "sha256": "0" * 64}}))
+      with patch("pool.model.urlopen", return_value=io.BytesIO(b"wrong")):
+        with self.assertRaisesRegex(ValueError, "pinned size or SHA-256"):
+          ensure_model(manifest_path, model_path)
+      self.assertFalse(model_path.exists())
+      self.assertFalse(model_path.with_suffix(".gguf.part").exists())
+
+  def test_installed_tinygrad_must_match_the_release_lock(self):
+    commit = "a" * 40
+
+    class Runtime:
+      def __init__(self, runtime_commit):
+        self.runtime_commit = runtime_commit
+
+      def read_text(self, _name):
+        return json.dumps({"url": "https://github.com/tylerguest/tinygrad",
+                           "vcs_info": {"commit_id": self.runtime_commit}})
+
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      lock = root / "tinygrad.lock"
+      lock.write_text(f"repository=https://github.com/tylerguest/tinygrad\ncommit={commit}\n")
+      with patch("pool.model.TINYGRAD_LOCK", lock), patch("pool.model.ROOT", root), \
+          patch("pool.model.distribution", return_value=Runtime(commit)) as distribution:
+        self.assertEqual(tinygrad_requirement(), f"tinygrad @ git+https://github.com/tylerguest/tinygrad@{commit}")
+        add_tinygrad_path(commit)
+        distribution.return_value = Runtime("b" * 40)
+        with self.assertRaisesRegex(RuntimeError, "pinned commit"):
+          add_tinygrad_path(commit)
+
+if __name__ == "__main__":
+  unittest.main()

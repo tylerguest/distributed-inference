@@ -8,11 +8,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
+from importlib.metadata import PackageNotFoundError, distribution
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MANIFEST = ROOT / "manifests" / "smollm2-135m-instruct-q8_0.json"
+def _project_file(*parts: str) -> Path:
+  source_path = ROOT.joinpath(*parts)
+  if source_path.is_file():
+    return source_path
+  return Path(sysconfig.get_path("data")) / "share" / "pool" / Path(*parts)
+
+DEFAULT_MANIFEST = _project_file("manifests", "smollm2-135m-instruct-q8_0.json")
 DEFAULT_MODEL_CACHE = Path.home() / ".cache" / "tinygrad" / "downloads" / "9bcac924d50f72942037584b89923d33"
-TINYGRAD_LOCK = ROOT / "tinygrad.lock"
+TINYGRAD_LOCK = _project_file("tinygrad.lock")
 MANIFEST_VERSION = 1
 WORKER_PROTOCOL_VERSION = 1
 
@@ -55,15 +64,58 @@ def check_manifest(path: Path, gguf: Path) -> str:
     raise ValueError(f"GGUF SHA-256 mismatch: expected {artifact['sha256']}, got {actual_hash}")
   return hashlib.sha256(manifest_bytes).hexdigest()
 
+def tinygrad_requirement() -> str:
+  values = dict(line.split("=", 1) for line in TINYGRAD_LOCK.read_text().splitlines() if line and not line.startswith("#"))
+  commit = values.get("commit", "")
+  if not values.get("repository", "").startswith("https://") or len(commit) != 40 or not all(char in "0123456789abcdef" for char in commit):
+    raise ValueError(f"tinygrad pin is invalid: {TINYGRAD_LOCK}")
+  return f"tinygrad @ git+{values['repository']}@{values['commit']}"
+
+def ensure_model(manifest_path: Path, gguf: Path) -> None:
+  if gguf.is_file():
+    return
+  manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+  artifact = manifest["artifact"]
+  expected_size = artifact["file_bytes"]
+  print(f"Downloading pinned {manifest['model_id']} ({expected_size / 1024 ** 2:.0f} MiB)...", flush=True)
+  gguf.parent.mkdir(parents=True, exist_ok=True)
+  temporary = gguf.with_suffix(gguf.suffix + ".part")
+  digest, received = hashlib.sha256(), 0
+  try:
+    with urlopen(artifact["url"], timeout=30.0) as response, temporary.open("wb") as output:
+      while block := response.read(1024 ** 2):
+        output.write(block)
+        digest.update(block)
+        received += len(block)
+    if received != expected_size or digest.hexdigest() != artifact["sha256"]:
+      raise ValueError(f"downloaded model failed its pinned size or SHA-256 check ({received} bytes)")
+    temporary.replace(gguf)
+  except BaseException:
+    temporary.unlink(missing_ok=True)
+    raise
+  print(f"Verified model saved to {gguf}", flush=True)
+
 def add_tinygrad_path(manifest_commit: str) -> None:
   values = dict(line.split("=", 1) for line in TINYGRAD_LOCK.read_text().splitlines() if line and not line.startswith("#"))
   if manifest_commit != values["commit"]:
     raise ValueError("the manifest and tinygrad.lock pin different commits")
   path = ROOT.parent / "tinygrad"
-  result = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-  if result.returncode or result.stdout.strip() != values["commit"]:
-    raise RuntimeError(f"tinygrad checkout must be at pinned commit {values['commit'][:12]}")
-  sys.path.insert(0, str(path))
+  if path.is_dir():
+    result = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    if result.returncode or result.stdout.strip() != values["commit"]:
+      raise RuntimeError(f"tinygrad checkout must be at pinned commit {values['commit'][:12]}")
+    sys.path.insert(0, str(path))
+    return
+  try:
+    direct_url = distribution("tinygrad").read_text("direct_url.json")
+  except PackageNotFoundError as error:
+    raise RuntimeError(f"install the pinned tinygrad runtime with `pool setup` ({values['commit'][:12]})") from error
+  if not direct_url:
+    raise RuntimeError("tinygrad must be installed from the pinned Git commit; run `pool setup`")
+  origin = json.loads(direct_url)
+  installed_commit = origin.get("vcs_info", {}).get("commit_id")
+  if installed_commit != values["commit"]:
+    raise RuntimeError(f"installed tinygrad must be at pinned commit {values['commit'][:12]}")
 
 def _compare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
   if args.steps < 2:

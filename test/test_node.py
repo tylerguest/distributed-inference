@@ -100,8 +100,10 @@ class TestNodeClientServer(unittest.TestCase):
       return worker
 
     initial = make_worker("CPU")
+    saved_configuration = []
     server = NodeServer(("127.0.0.1", 0), initial, node_id="config-node", device="CPU",
-                        hardware=initial.hardware, device_options=devices, worker_factory=make_worker)
+                        hardware=initial.hardware, device_options=devices, worker_factory=make_worker,
+                        configuration_callback=lambda device, budget: saved_configuration.append((device, budget)))
     server.start()
     client = NodeClient(self.spec, server.endpoint)
     gpu_status = [{"index": 0, "device_id": "gpu-0", "name": "Test GPU", "free_bytes": 3 * 1024 ** 3}]
@@ -115,6 +117,7 @@ class TestNodeClientServer(unittest.TestCase):
         self.assertEqual(client.gpu_contribution_bytes, 1024 * 1024 ** 2)
         self.assertEqual(len(created), 2)
         self.assertEqual(created[0].health().active_sessions, 0)
+        self.assertEqual(saved_configuration, [("CUDA:0", 1024 * 1024 ** 2)])
     finally:
       server.shutdown()
 

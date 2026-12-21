@@ -1,3 +1,31 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "distributed-inference-pool"
+version = "0.1.0"
+description = "Owner-run peer-to-peer inference nodes"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "jinja2>=3.1,<4",
+  "packaging>=24",
+]
+
+[project.scripts]
+pool = "pool.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/pool" = ["tinygrad.lock"]
+"share/pool/manifests" = ["manifests/smollm2-135m-instruct-q8_0.json"]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 150

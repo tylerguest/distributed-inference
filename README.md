@@ -162,6 +162,32 @@ certificate setup are not needed. The current proof still has no automatic peer 
 [`scripts/node_b.sh`](scripts/node_b.sh) can manage a node over SSH for development computers we own. It is a maintainer convenience, not the volunteer
 node update design. The planned volunteer flow is for each node to notify its owner of a release and update only when the owner runs `pool update`.
 
+### Owner-controlled updates
+
+The packaged `pool` command is the owner-run path for volunteer nodes. Its first PyPI release is not published yet; the release workflow is ready in
+`.github/workflows/release.yml` and requires a one-time PyPI Trusted Publisher configuration for this GitHub repository.
+
+After the first release is available, install it once and set up tinygrad at the commit included in that Pool release:
+
+```bash
+pipx install distributed-inference-pool
+pool setup
+pool node start --range-index 1 --host 0.0.0.0 --allow-insecure-lan
+```
+
+`pool node start` saves the node settings in `~/.config/pool/node.json`; later, `pool node start` reuses them. Device and VRAM budget changes applied
+from the dashboard are saved there too. It downloads SmolLM2 on first use, verifies the pinned size and SHA-256, and then starts the worker. Use the
+matching range index for the model stage assigned to that computer. The LAN flags above are for the current trusted-Wi-Fi proof; a public node should
+wait for the authenticated peer transport.
+
+The running CLI checks for a stable Pool release on a background thread, so a slow or unavailable package index does not delay node startup. It prints a
+notice when a newer version is available. The owner stops the node, runs `pool update`, and restarts it with `pool node start`. `pool update --check` only
+checks availability, and `pool update` refuses to modify an environment while a node started through this CLI is running. The updater checks the wheel
+SHA-256 published by PyPI and installs the exact tinygrad commit bundled in that release's `tinygrad.lock`. It never applies an update or restarts the
+node on its own.
+
+The existing `scripts/start_node.sh` remains the source-checkout developer launcher. It does not auto-update and is not the volunteer release path.
+
 ## OpenAI-compatible Pool gateway
 
 Start the local two-worker API with:

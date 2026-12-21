@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import socketserver
 import ssl
+import sys
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic_ns
 from typing import Any, Callable
@@ -227,7 +228,8 @@ class NodeServer:
                hardware: dict[str, Any] | None = None, server_context: ssl.SSLContext | None = None,
                client_context: ssl.SSLContext | None = None, timeout: float = DEFAULT_TIMEOUT,
                allow_insecure_lan: bool = False, gpu_contribution_bytes: int | None = None,
-               device_options: tuple[dict[str, Any], ...] = (), worker_factory: Callable[[str], Any] | None = None):
+               device_options: tuple[dict[str, Any], ...] = (), worker_factory: Callable[[str], Any] | None = None,
+               configuration_callback: Callable[[str, int | None], None] | None = None):
     host, port = address
     if not host or type(port) is not int or not 0 <= port < 65536 or timeout <= 0:
       raise ValueError("node server needs a host, valid port, and positive timeout")
@@ -237,6 +239,7 @@ class NodeServer:
     self.worker, self.device, self.hardware = worker, device, hardware or worker_hardware(device)
     self.gpu_contribution_bytes = gpu_contribution_bytes
     self.worker_factory = worker_factory
+    self.configuration_callback = configuration_callback
     self._worker_lock = Lock()
     self.device_options = device_options or self._default_device_options()
     self.node_id = node_id or uuid4().hex
@@ -360,6 +363,7 @@ class NodeServer:
         if is_gpu and budget_bytes < current_vram:
           raise StageError("BUDGET_TOO_SMALL", f"the loaded range currently uses {current_vram // 1024 ** 2} MiB")
         self.gpu_contribution_bytes = budget_bytes if is_gpu else None
+        self._persist_configuration()
         return {"device": self.device, "hardware": self.hardware,
                 "gpu_contribution_bytes": self.gpu_contribution_bytes}
 
@@ -387,8 +391,17 @@ class NodeServer:
       self.worker, self.device = next_worker, device
       self.hardware = next_worker.hardware
       self.gpu_contribution_bytes = budget_bytes if is_gpu else None
+      self._persist_configuration()
       return {"device": self.device, "hardware": self.hardware,
               "gpu_contribution_bytes": self.gpu_contribution_bytes}
+
+  def _persist_configuration(self) -> None:
+    if self.configuration_callback is None:
+      return
+    try:
+      self.configuration_callback(self.device, self.gpu_contribution_bytes)
+    except OSError as error:
+      print(f"Could not save node configuration: {error}", file=sys.stderr, flush=True)
 
   def _handle(self, connection: socket.socket) -> bool:
     try:
@@ -732,19 +745,24 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
   if args.allow_insecure_lan and args.tls_ca:
     parser.error("--allow-insecure-lan cannot be combined with TLS")
   try:
-    if args.gpu_contribution_mib is not None:
-      if args.gpu_contribution_mib < 1:
+    if args.gpu_contribution_mib is not None and args.gpu_contribution_bytes is not None:
+      parser.error("GPU contribution may be set in MiB or bytes, not both")
+    if args.gpu_contribution_mib is not None or args.gpu_contribution_bytes is not None:
+      if args.gpu_contribution_mib is not None and args.gpu_contribution_mib < 1:
         parser.error("--gpu-contribution-mib must be positive when set")
+      if args.gpu_contribution_bytes is not None and args.gpu_contribution_bytes < 1:
+        parser.error("saved GPU contribution must be positive when set")
       if not args.device.upper().startswith("CUDA"):
         parser.error("--gpu-contribution-mib requires a CUDA device")
     os.environ["DEV"] = args.device
-    from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
+    from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest, ensure_model
 
     manifest_path = args.manifest or DEFAULT_MANIFEST
     model_path = args.gguf or DEFAULT_MODEL_CACHE
-    digest = check_manifest(manifest_path, model_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     add_tinygrad_path(manifest["tinygrad_commit"])
+    ensure_model(manifest_path, model_path)
+    digest = check_manifest(manifest_path, model_path)
     from pool.runtime import cpu_specs
     from pool.worker import start_worker
 
@@ -761,8 +779,10 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
       current_vram = processes.get(worker.pid, minimum_gpu_bytes)
       gpu = next((item for item in gpus if item["device_id"] == hardware.get("device_id")), None)
       maximum = 0 if gpu is None else max(0, int(gpu["free_bytes"]) + current_vram - GPU_SAFETY_RESERVE_BYTES)
-      gpu_contribution_bytes = max(current_vram, minimum_gpu_bytes) if args.gpu_contribution_mib is None else \
-        args.gpu_contribution_mib * 1024 ** 2
+      requested_budget = args.gpu_contribution_bytes
+      if requested_budget is None and args.gpu_contribution_mib is not None:
+        requested_budget = args.gpu_contribution_mib * 1024 ** 2
+      gpu_contribution_bytes = max(current_vram, minimum_gpu_bytes) if requested_budget is None else requested_budget
       if gpu_contribution_bytes < current_vram or gpu_contribution_bytes < minimum_gpu_bytes:
         worker.shutdown()
         parser.error(f"GPU contribution must be at least {max(current_vram, minimum_gpu_bytes) // 1024 ** 2} MiB for this range")
@@ -772,13 +792,19 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     device_options = _node_device_options(args.device, hardware, minimum_gpu_bytes)
     def worker_factory(device):
       return start_worker(model_path, spec, device=device)
+    def configuration_changed(device, budget_bytes):
+      if args.settings_path is None:
+        return
+      from pool.cli import _save_runtime_settings
+      _save_runtime_settings(args.settings_path, device, budget_bytes)
+
     local_server_context = server_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     local_client_context = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     node = NodeServer((args.host, args.port), worker, node_id=args.node_id, device=args.device,
                       hardware=hardware, server_context=local_server_context,
                       client_context=local_client_context, allow_insecure_lan=args.allow_insecure_lan,
                       gpu_contribution_bytes=gpu_contribution_bytes, device_options=device_options,
-                      worker_factory=worker_factory)
+                      worker_factory=worker_factory, configuration_callback=configuration_changed)
     print(f"Pool node {node.node_id} serving {spec.address.range_id} ({spec.start_block}:{spec.end_block}) "
           f"at {node.address[0]}:{node.address[1]} on {args.device}", flush=True)
     try:
@@ -792,7 +818,7 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     print(f"node startup failed: {error}", file=__import__("sys").stderr)
     return 1
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
   parser = argparse.ArgumentParser(description=__doc__)
   commands = parser.add_subparsers(dest="command", required=True)
   serve = commands.add_parser("serve", help="verify and serve one model range as a user-run P2P node")
@@ -804,11 +830,13 @@ def main() -> int:
   serve.add_argument("--node-id", default=None, help="stable node identity; defaults to a random ID for this process")
   serve.add_argument("--device", default="CPU", help="tinygrad device, such as CPU or CUDA:PTX")
   serve.add_argument("--gpu-contribution-mib", type=int, help="maximum VRAM contribution budget for this GPU node, in MiB")
+  serve.add_argument("--gpu-contribution-bytes", type=int, help=argparse.SUPPRESS)
+  serve.add_argument("--settings-path", type=Path, help=argparse.SUPPRESS)
   serve.add_argument("--tls-ca", type=Path, help="CA certificate used to authenticate peers")
   serve.add_argument("--tls-cert", type=Path, help="this node's TLS certificate")
   serve.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
   serve.add_argument("--allow-insecure-lan", action="store_true", help="allow unencrypted node RPC on a trusted development LAN")
-  args = parser.parse_args()
+  args = parser.parse_args(argv)
   if args.command == "serve":
     return _serve(args, serve)
   return 2

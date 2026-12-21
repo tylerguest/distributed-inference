@@ -40,17 +40,13 @@ if [[ ! -d "$tinygrad_dir/.git" ]]; then
   git clone --quiet "$tinygrad_repo" "$tinygrad_dir"
 fi
 
-if [[ "$(git -C "$tinygrad_dir" remote get-url origin)" != "$tinygrad_repo" ]]; then
-  echo "The sibling tinygrad checkout has a different origin: $tinygrad_dir" >&2
-  exit 1
-fi
 if [[ "$(git -C "$tinygrad_dir" rev-parse HEAD)" != "$tinygrad_commit" ]]; then
   if [[ -n "$(git -C "$tinygrad_dir" status --porcelain)" ]]; then
     echo "The tinygrad checkout has local changes; refusing to switch its revision." >&2
     exit 1
   fi
   echo "Selecting tinygrad's pinned revision..."
-  git -C "$tinygrad_dir" fetch --quiet origin "$tinygrad_branch"
+  git -C "$tinygrad_dir" fetch --quiet "$tinygrad_repo" "$tinygrad_branch"
   git -C "$tinygrad_dir" checkout --quiet --detach "$tinygrad_commit"
 fi
 

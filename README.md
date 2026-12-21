@@ -113,90 +113,30 @@ Each participating computer runs a native node process. A node verifies the pinn
 range's KV cache, and serves stage RPCs. The first node receives token IDs from the gateway and forwards hidden activations directly to the next node. Final
 logits return to the gateway through the peer route. The gateway coordinates sessions and samples tokens; it does not relay hidden activations between stages.
 
-### Prepare a clean second computer
+### Start a node on another computer
 
-Clone Pool and the pinned tinygrad fork as sibling directories so the node can verify and load the exact tinygrad commit. The Pool repository is private, so
-the second computer must be authenticated to your GitHub account.
+Clone Pool on the other computer, then run this one command from its folder:
 
 ```bash
-git clone https://github.com/tylerguest/distributed-inference.git
-git clone https://github.com/tylerguest/tinygrad.git
-git -C tinygrad checkout pool-smollm-tokenizer
-cd distributed-inference
-python3 -m venv .venv
-.venv/bin/pip install jinja2
-.venv/bin/python3 scripts/probe_model.py
+git clone https://github.com/tylerguest/distributed-inference.git && cd distributed-inference && ./scripts/start_node.sh 1
 ```
 
-The probe fetches and verifies the pinned SmolLM2 artifact into tinygrad's local model cache. Run it once on each computer before starting the node. It also
-checks that `../tinygrad` is at the pinned commit.
+The script creates `.venv`, fetches and checks out Pool's pinned tinygrad revision, downloads SmolLM2 on first run, and starts range 1 as `node-b`. The Pool
+repository is private, so sign in to GitHub first. Run `./scripts/start_node.sh 0` on the gateway computer to start its `node-a` range. Each computer still needs
+the full GGUF file; each node loads only its assigned range.
 
-For the current proof, **each computer needs the full pinned GGUF file on disk**, although each node loads only its assigned range into memory. P2P model-piece
-seeding and discovery are later roadmap work.
+To join over Wi-Fi, put the computer's three trusted LAN certificate files in `.node-certs/` as `pool-ca.crt`, `node.crt`, and `node.key`, then run the same
+command. The script detects the bundle, enables mutual TLS, and listens for the peer on the LAN. The certificate must include the node computer's LAN IP.
 
-First, run both node agents on one computer to verify the direct transport without TLS. The commands use separate local ports; run each in its own terminal:
-
-```bash
-PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 0 --host 127.0.0.1 --port 8765 --node-id node-a
-PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 1 --host 127.0.0.1 --port 8766 --node-id node-b
-```
-
-The node defaults to the pinned model cache. Pass `--gguf /path/to/model.gguf` when the verified artifact is elsewhere. Set `--device CUDA:PTX` on a node
-that should load its assigned range on the GPU.
-
-The static route maps each manifest range to one node. Copy [`examples/lan-route.json`](examples/lan-route.json), replace the sample addresses with the
-node IPs, and keep the range IDs and node IDs aligned with the node commands. For the same-computer check, change `node-b`'s route port to `8766`. On two
-different computers, both nodes can use port `8765`. Start the gateway on the computer where the chat client runs:
+On the gateway computer, point the `final` range in `examples/lan-route.json` at the new node's LAN IP, then start the gateway with its own trusted certificate:
 
 ```bash
-PYTHONPATH=src .venv/bin/python -u -m pool.gateway --host 127.0.0.1 --port 8001 --route-config examples/lan-route.json
-```
-
-Open `http://127.0.0.1:8001/`. The status page should identify the transport as `direct P2P nodes` and report each node's hardware. The gateway's HTTP API
-remains local to that computer. A request sends token IDs to the first range; the first node sends hidden activations directly to the next range; the final
-logits return along the peer chain. The catalog is not involved.
-
-For a second physical computer, bind each node to a reachable interface with `--host 0.0.0.0` and use its LAN address in the route file. **Non-loopback node
-links require mutual TLS.** Give each computer a CA-signed certificate whose IP subject alternative name matches its route address. For a trusted LAN
-development CA, generate a CA key and certificate on one trusted machine, then issue one leaf certificate per node IP:
-
-```bash
-mkdir -p .node-certs
-cd .node-certs
-openssl req -x509 -newkey rsa:3072 -nodes -keyout pool-ca.key -out pool-ca.crt -days 3650 \
-  -subj '/CN=Pool LAN Dev CA' -addext 'basicConstraints=critical,CA:TRUE' \
-  -addext 'keyUsage=critical,keyCertSign,cRLSign'
-openssl req -new -newkey rsa:2048 -nodes -keyout pc-a.key -out pc-a.csr -subj '/CN=pc-a'
-printf 'subjectAltName=IP:192.168.1.10\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > pc-a.ext
-openssl x509 -req -in pc-a.csr -CA pool-ca.crt -CAkey pool-ca.key -CAcreateserial -out pc-a.crt -days 365 -extfile pc-a.ext
-openssl req -new -newkey rsa:2048 -nodes -keyout pc-b.key -out pc-b.csr -subj '/CN=pc-b'
-printf 'subjectAltName=IP:192.168.1.11\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > pc-b.ext
-openssl x509 -req -in pc-b.csr -CA pool-ca.crt -CAkey pool-ca.key -CAcreateserial -out pc-b.crt -days 365 -extfile pc-b.ext
-cd ..
-```
-
-Copy `.node-certs/pool-ca.crt` to both computers, `.node-certs/pc-a.crt` and `.node-certs/pc-a.key` to PC A, and `.node-certs/pc-b.crt` and
-`.node-certs/pc-b.key` to PC B. Keep `.node-certs/pool-ca.key` on the trusted
-machine and each leaf private key with its owner. Start each node with `--tls-ca`, `--tls-cert`, and `--tls-key`; pass the same options and PC A's
-certificate to the gateway. With the sample addresses, the commands are:
-
-```bash
-# PC A
-PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 0 --host 0.0.0.0 --port 8765 --node-id node-a \
-  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/pc-a.crt --tls-key .node-certs/pc-a.key
-
-# PC B
-PYTHONPATH=src .venv/bin/python -u -m pool.node serve --range-index 1 --host 0.0.0.0 --port 8765 --node-id node-b \
-  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/pc-b.crt --tls-key .node-certs/pc-b.key
-
-# PC A, after both nodes report ready
 PYTHONPATH=src .venv/bin/python -u -m pool.gateway --host 127.0.0.1 --port 8001 --route-config examples/lan-route.json \
-  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/pc-a.crt --tls-key .node-certs/pc-a.key
+  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/node.crt --tls-key .node-certs/node.key
 ```
 
-Restrict the node port in the host firewall to the trusted LAN and issue the development CA only to computers you trust. The current proof has no automatic
-discovery, NAT traversal, weight seeding, or route repair. The node client retries an identical stage step once after an ambiguous network failure; if the
-peer remains unavailable, the request ends. It does not reconnect or replace a failed node automatically.
+Allow port `8765` only from the trusted LAN. The current proof requires the full GGUF file on each machine and a manually configured two-range route; it does not yet
+provide automatic discovery, NAT traversal, model-piece seeding, or route repair.
 
 ## OpenAI-compatible Pool gateway
 

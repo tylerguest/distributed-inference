@@ -923,7 +923,9 @@
         Math.min(contribution.block_count, Math.floor((budget * MIB - base) / perBlock)) : 0;
       el("budgetValue").textContent = formatBudget(budget);
       if (!contribution.enabled) {
-        el("budgetPlan").textContent = "No supported NVIDIA GPU is available to this local gateway.";
+        el("budgetPlan").textContent = state.status?.transport === "direct P2P nodes" ?
+          "This direct node route does not let the gateway change worker GPU allocation." :
+          "No supported NVIDIA GPU is available to this local gateway.";
       } else if (!blocks) {
         el("budgetPlan").textContent = `Estimated route: all ${contribution.block_count} blocks stay on CPU.`;
       } else if (blocks === contribution.block_count) {
@@ -942,7 +944,8 @@
       slider.max = String(maximum);
       if (state.budgetDraft === null) slider.value = String(Math.min(selected, maximum));
       slider.disabled = !contribution.enabled || maximum === 0 || state.configuringBudget || data.active_requests > 0;
-      el("budgetMaxLabel").textContent = maximum ? `${formatBudget(maximum)} selectable` : "No safe VRAM budget";
+      el("budgetMaxLabel").textContent = maximum ? `${formatBudget(maximum)} selectable` :
+        data.transport === "direct P2P nodes" ? "Managed by node owners" : "No safe VRAM budget";
       const busy = data.active_requests > 0 || state.configuringBudget;
       el("applyBudget").disabled = slider.disabled || busy || Number(slider.value) === selected;
       el("contributionBadge").textContent = state.configuringBudget ? "Applying" : busy ? "Wait for idle" : "Local only";
@@ -1002,9 +1005,11 @@
         const title = document.createElement("div");
         title.className = "stage-title";
         const name = document.createElement("strong");
-        name.textContent = `Worker ${worker.id}`;
+        const nodeSuffix = worker.node_id?.replace(/^node-/i, "");
+        name.textContent = worker.node_id ? `Node ${nodeSuffix.toUpperCase()}` : `Worker ${worker.id}`;
+        if (worker.node_id) name.title = worker.node_id;
         const range = document.createElement("small");
-        range.textContent = rangeText(worker);
+        range.textContent = `${worker.id} · ${rangeText(worker)}`;
         title.append(name, range);
         const sub = document.createElement("div");
         sub.className = "stage-sub";
@@ -1072,6 +1077,7 @@
       el("modelBackend").textContent = data.backend;
       el("modelBlocks").textContent = `${data.block_count} blocks`;
       el("modelContext").textContent = `${Number(data.max_context).toLocaleString()} tokens`;
+      el("endpointValue").textContent = `${location.origin}/v1`;
       el("routeTransport").textContent = data.transport;
       el("backendLabel").textContent = `${data.backend} · ${data.transport}`;
       el("routeBadge").textContent = data.status === "degraded" ? "Route degraded" : data.status === "busy" ? "Inference active" : "Route ready";

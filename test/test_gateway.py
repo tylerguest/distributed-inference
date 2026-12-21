@@ -87,6 +87,7 @@ class FakeGPUWorker:
 
 class FakeNodeStatusWorker:
   is_node = True
+  node_id = "node-b"
   device = "CPU"
   hardware = {"kind": "CPU", "name": "Test CPU"}
 
@@ -233,6 +234,20 @@ class TestPoolGatewayRemoteStatus(unittest.TestCase):
     self.assertEqual(status["status"], "degraded")
     self.assertEqual(status["workers"][0]["status"], "offline")
 
+  def test_node_identity_is_included_in_worker_status(self):
+    service = self.make_service(FakeNodeStatusWorker())
+    with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
+      status = service.status()
+    self.assertEqual(status["workers"][0]["node_id"], "node-b")
+
+  def test_static_node_route_does_not_advertise_gateway_vram_budget(self):
+    service = self.make_service(FakeNodeStatusWorker())
+    gpu = [{"index": 0, "device_id": "gpu-0", "name": "Test GPU", "free_bytes": 2 * 1024 ** 3}]
+    with patch("pool.gateway.nvidia_memory_usage", return_value=({}, gpu)):
+      status = service.status()
+    self.assertFalse(status["contribution"]["enabled"])
+    self.assertEqual(status["contribution"]["max_budget_bytes"], 0)
+
   def test_memory_rpc_failure_keeps_healthy_worker_online(self):
     service = self.make_service(FakeNodeStatusWorker(memory_error=TimeoutError("memory RPC timed out")))
     with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
@@ -303,6 +318,7 @@ class TestPoolGatewayHTTP(unittest.TestCase):
       page = response.read().decode()
     self.assertIn("Pool", page)
     self.assertIn("VRAM contribution", page)
+    self.assertIn("`${location.origin}/v1`", page)
 
   def test_nonstream_completion_returns_openai_shape(self):
     status, content_type, data = self.post(request_body())

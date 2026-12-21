@@ -500,7 +500,8 @@ class PoolGateway:
           if type(capacity) is int:
             identity = hardware.get("device_id") or f"{device}:{hardware.get('name')}:{capacity}"
             pool_gpu_capacities[identity] = capacity
-      workers.append({"id": spec.address.range_id, "start_block": spec.start_block, "end_block": spec.end_block,
+      workers.append({"id": spec.address.range_id, "node_id": getattr(worker, "node_id", None),
+        "start_block": spec.start_block, "end_block": spec.end_block,
         "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
         "hardware": getattr(worker, "hardware", {"label": device}),
         "status": "busy" if loaded and active_requests else
@@ -512,7 +513,7 @@ class PoolGateway:
       backend = f"Mixed · {backend}"
     available_budget = available_gpu_budget(gpus, worker_gpu_vram)
     current_budget_ceiling = ((gpu_budget_bytes + MIB - 1) // MIB) * MIB
-    maximum = max(available_budget, current_budget_ceiling)
+    maximum = max(available_budget, current_budget_ceiling) if route_builder is not None else 0
     plan = gpu_plan(manifest, gpu_budget_bytes) if manifest is not None else None
     contribution = {"enabled": route_builder is not None and bool(gpus), "budget_bytes": gpu_budget_bytes,
       "max_budget_bytes": maximum, "available_budget_bytes": available_budget,

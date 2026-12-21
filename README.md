@@ -85,9 +85,10 @@ weights across sessions. Close a partially consumed `generate()` iterator to can
 ## Loopback worker demo
 
 Run `python3 -u -m pool.demo_loopback` to compare the in-process route with two spawned CPU workers over localhost TCP. The demo reports token IDs,
-per-stage times, worker process RSS and peak RSS, and a separate full-model process peak RSS. RSS includes Python, runtime allocations and mapped pages.
-It is a process-level measurement and does not isolate model weights or KV memory. Add `--verify-failures` to force a socket timeout during a stage call,
-check same-step replay, cancel a timed-out call, stop a worker during a request, and rerun on a replacement worker.
+per-stage times, per-process RSS/high-water/PSS, and sampled aggregate PSS for the gateway and workers. It prints the manifest's Q8 weight size,
+FP16-equivalent estimate, and KV budget. PSS apportions shared pages across processes; runtime and temporary allocations remain included. Add
+`--verify-failures` to force a socket timeout and retry, cancel a timed-out call, exercise the one-connection backlog under concurrent health traffic,
+stop a worker during a request, and rerun on a replacement worker.
 
 ## Code style
 

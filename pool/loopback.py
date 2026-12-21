@@ -14,6 +14,7 @@ from pool.stage_protocol import (
 )
 
 _MAX_FRAME = 64 * 1024 * 1024
+MAX_PENDING_CONNECTIONS = 1
 _FRAME = struct.Struct("!I")
 
 def _address(value: dict[str, Any]) -> StageAddress:
@@ -40,6 +41,28 @@ def _metadata_payload(payload: Payload) -> dict[str, Any]:
 
 def _metadata_ref(ref: SessionRef) -> dict[str, Any]:
   return asdict(ref)
+
+def process_memory_usage(pid: int) -> dict[str, int | None]:
+  """Read current RSS, lifetime peak RSS, and proportional set size on Linux."""
+  values: dict[str, int | None] = {"rss_bytes": None, "peak_rss_bytes": None, "pss_bytes": None}
+  try:
+    with open(f"/proc/{pid}/status", encoding="utf-8") as status:
+      for line in status:
+        if line.startswith("VmRSS:"):
+          values["rss_bytes"] = int(line.split()[1]) * 1024
+        elif line.startswith("VmHWM:"):
+          values["peak_rss_bytes"] = int(line.split()[1]) * 1024
+  except (FileNotFoundError, PermissionError, ValueError):
+    pass
+  try:
+    with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as rollup:
+      for line in rollup:
+        if line.startswith("Pss:"):
+          values["pss_bytes"] = int(line.split()[1]) * 1024
+          break
+  except (FileNotFoundError, PermissionError, ValueError):
+    pass
+  return values
 
 def _send(sock: socket.socket, metadata: dict[str, Any], data: bytes = b"") -> None:
   header = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
@@ -97,7 +120,7 @@ def _worker_main(gguf: str, encoded_spec: dict[str, Any], startup: Any) -> None:
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", 0))
-    server.listen(8)
+    server.listen(MAX_PENDING_CONNECTIONS)
     server.settimeout(0.25)
     worker = _cpu_worker(load_range(Path(gguf), spec.start_block, spec.end_block, spec.max_context), spec)
     health = worker.health()
@@ -196,17 +219,7 @@ class LoopbackWorkerClient:
     self._rpc({"op": "cancel", "ref": _metadata_ref(ref)})
 
   def memory_usage(self) -> dict[str, int | None]:
-    values: dict[str, int | None] = {"rss_bytes": None, "peak_rss_bytes": None}
-    try:
-      with open(f"/proc/{self.pid}/status", encoding="utf-8") as status:
-        for line in status:
-          if line.startswith("VmRSS:"):
-            values["rss_bytes"] = int(line.split()[1]) * 1024
-          elif line.startswith("VmHWM:"):
-            values["peak_rss_bytes"] = int(line.split()[1]) * 1024
-    except (FileNotFoundError, PermissionError, ValueError):
-      pass
-    return values
+    return process_memory_usage(self.pid)
 
   def shutdown(self) -> None:
     if self._process.is_alive():

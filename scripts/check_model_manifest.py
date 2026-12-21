@@ -23,11 +23,18 @@ def check_manifest(path: Path, gguf: Path) -> str:
   block_count = manifest["architecture"]["block_count"]
   if type(block_count) is not int or block_count < 1:
     raise ValueError("block count must be a positive integer")
+  proof, arch = manifest["proof"], manifest["architecture"]
+  max_context, batch_size = proof["max_context"], proof["batch_size"]
+  if type(max_context) is not int or max_context < 1 or type(batch_size) is not int or batch_size < 1:
+    raise ValueError("proof context and batch size must be positive integers")
   position = 0
   for stage in manifest["proof"]["ranges"]:
     start, end = stage["start_block"], stage["end_block_exclusive"]
     if type(start) is not int or type(end) is not int or start != position or not start < end <= block_count:
       raise ValueError(f"invalid block range [{start}, {end}) at block {position}")
+    expected_kv = (end - start) * max_context * batch_size * 2 * arch["kv_heads"] * arch["head_dim"] * 2
+    if stage.get("fp16_kv_bytes") != expected_kv:
+      raise ValueError(f"range [{start}, {end}) has an invalid fp16 KV byte count")
     position = end
   if position != block_count:
     raise ValueError(f"range coverage stops at block {position}; expected {block_count}")

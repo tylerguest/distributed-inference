@@ -99,10 +99,11 @@ def cpu_specs(manifest: dict, manifest_digest: str) -> tuple[StageSpec, StageSpe
   boundaries = (stages[0]["start_block"], stages[1]["start_block"], stages[1]["end_block_exclusive"])
   def spec(index: int) -> StageSpec:
     start, end = boundaries[index:index + 2]
+    kv_bytes_per_token = 2 * arch["kv_heads"] * arch["head_dim"] * 2  # FP16 key and value tensors
     return StageSpec(
       StageAddress(manifest["worker_protocol_version"], manifest_digest, stages[index]["id"]), start, end,
       "tokens" if index == 0 else "hidden", "hidden" if index == 0 else "logits", arch["hidden_size"],
-      manifest["tokenizer"]["vocab_size"], proof["max_context"], (end - start) * 8 * arch["kv_heads"] * arch["head_dim"], "float32",
+      manifest["tokenizer"]["vocab_size"], proof["max_context"], (end - start) * kv_bytes_per_token, "float32",
     )
 
   return spec(0), spec(1)

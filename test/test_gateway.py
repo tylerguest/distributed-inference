@@ -267,6 +267,40 @@ class TestPoolGatewayRemoteStatus(unittest.TestCase):
     self.assertEqual(status["pool_gpu_contribution_set_count"], 1)
     self.assertEqual(status["pool_gpu_contribution_unset_count"], 1)
 
+  def test_gateway_applies_hardware_and_budget_settings_to_a_node(self):
+    worker = FakeNodeStatusWorker()
+    worker.device_options = [{"device": "CPU", "hardware": {"kind": "CPU"}, "max_contribution_bytes": 0},
+      {"device": "CUDA:0", "hardware": {"kind": "GPU", "name": "Test GPU"},
+       "max_contribution_bytes": 2 * 1024 ** 3}]
+    worker.supports_configuration = True
+    calls = []
+
+    def configure(device, budget_bytes):
+      calls.append((device, budget_bytes))
+      worker.device = device
+      worker.gpu_contribution_bytes = budget_bytes
+
+    worker.configure = configure
+    route = FakeRoute()
+    route.workers = [worker]
+    service = PoolGateway("test-model", FakeTokenizer(), FakeTemplate(), route)
+    with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
+      status = service.configure_node("node-b", "CUDA:0", 768)
+    self.assertEqual(calls, [("CUDA:0", 768 * MIB)])
+    self.assertEqual(status["pool_gpu_contribution_bytes"], 768 * MIB)
+    self.assertEqual(status["workers"][0]["device"], "CUDA:0")
+
+  def test_gateway_rejects_node_configuration_while_inference_is_active(self):
+    worker = FakeNodeStatusWorker()
+    worker.supports_configuration = True
+    worker.configure = lambda device, budget_bytes: self.fail("busy route must not call node RPC")
+    route = FakeRoute()
+    route.workers = [worker]
+    service = PoolGateway("test-model", FakeTokenizer(), FakeTemplate(), route)
+    service._active_requests = 1
+    with self.assertRaisesRegex(GatewayError, "active request"):
+      service.configure_node("node-b", "CPU", 0)
+
   def test_memory_rpc_failure_keeps_healthy_worker_online(self):
     service = self.make_service(FakeNodeStatusWorker(memory_error=TimeoutError("memory RPC timed out")))
     with patch("pool.gateway.nvidia_memory_usage", return_value=({}, [])):
@@ -339,7 +373,27 @@ class TestPoolGatewayHTTP(unittest.TestCase):
     self.assertIn("VRAM contribution", page)
     self.assertIn("data.pool_gpu_contribution_bytes", page)
     self.assertIn('data.transport === "direct P2P nodes"', page)
+    self.assertIn("/api/node-config", page)
+    self.assertIn("directNodeControls", page)
     self.assertIn("`${location.origin}/v1`", page)
+
+  def test_node_configuration_endpoint_forwards_dashboard_settings(self):
+    worker = FakeNodeStatusWorker()
+    worker.device_options = [{"device": "CPU", "hardware": {"kind": "CPU"}, "max_contribution_bytes": 0}]
+    worker.supports_configuration = True
+    calls = []
+    worker.configure = lambda device, budget_bytes: calls.append((device, budget_bytes))
+    self.route.workers = [worker]
+    request = Request(f"{self.base_url}/api/node-config", data=json.dumps({"node_id": "node-b", "device": "CPU",
+      "budget_mib": 0}).encode(), headers={"Content-Type": "application/json"})
+    try:
+      with urlopen(request, timeout=5) as response:
+        result = json.loads(response.read())
+      self.assertEqual(response.status, 200)
+      self.assertEqual(calls, [("CPU", 0)])
+      self.assertEqual(result["transport"], "direct P2P nodes")
+    finally:
+      self.route.workers = []
 
   def test_nonstream_completion_returns_openai_shape(self):
     status, content_type, data = self.post(request_body())

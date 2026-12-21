@@ -5,6 +5,7 @@ from pathlib import Path
 from struct import pack, unpack
 from threading import Barrier, Thread
 from time import monotonic, monotonic_ns, sleep
+from unittest.mock import patch
 
 from pool.node import (
   NodeClient,
@@ -81,6 +82,67 @@ class TestNodeClientServer(unittest.TestCase):
     self.assertEqual(self.worker.health().active_sessions, 1)
     self.client.close_session(ref)
     self.assertEqual(self.worker.health().active_sessions, 0)
+
+  def test_dashboard_configuration_can_switch_node_hardware_and_budget(self):
+    hardware = {"kind": "GPU", "name": "Test GPU", "device_id": "gpu-0", "capacity_bytes": 4 * 1024 ** 3}
+    devices = ({"device": "CPU", "hardware": {"kind": "CPU", "name": "Test CPU"},
+                "minimum_contribution_bytes": 0},
+               {"device": "CUDA:0", "hardware": hardware, "minimum_contribution_bytes": 256 * 1024 ** 2})
+    created = []
+
+    def make_worker(device):
+      worker = self.make_worker(self.spec, device)
+      worker.device = device
+      worker.hardware = {"kind": "CPU", "name": "Test CPU"} if device == "CPU" else hardware
+      worker.pid = 800 + len(created)
+      worker.shutdown = lambda: None
+      created.append(worker)
+      return worker
+
+    initial = make_worker("CPU")
+    server = NodeServer(("127.0.0.1", 0), initial, node_id="config-node", device="CPU",
+                        hardware=initial.hardware, device_options=devices, worker_factory=make_worker)
+    server.start()
+    client = NodeClient(self.spec, server.endpoint)
+    gpu_status = [{"index": 0, "device_id": "gpu-0", "name": "Test GPU", "free_bytes": 3 * 1024 ** 3}]
+    try:
+      with patch("pool.node.nvidia_memory_usage", return_value=({}, gpu_status)):
+        client.health()
+        self.assertTrue(client.supports_configuration)
+        configured = client.configure("CUDA:0", 1024 * 1024 ** 2)
+        self.assertEqual(configured["device"], "CUDA:0")
+        self.assertEqual(client.device, "CUDA:0")
+        self.assertEqual(client.gpu_contribution_bytes, 1024 * 1024 ** 2)
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0].health().active_sessions, 0)
+    finally:
+      server.shutdown()
+
+  def test_dashboard_configuration_rejects_active_node_sessions(self):
+    hardware = {"kind": "GPU", "name": "Test GPU", "device_id": "gpu-0", "capacity_bytes": 4 * 1024 ** 3}
+    configured_worker = self.make_worker(self.spec, "config")
+    configured_worker.device = "CUDA:0"
+    configured_worker.hardware = hardware
+    configured_worker.pid = 812
+    configured_worker.shutdown = lambda: None
+    server = NodeServer(("127.0.0.1", 0), configured_worker, node_id="busy-config-node", device="CUDA:0",
+      hardware=hardware, gpu_contribution_bytes=512 * 1024 ** 2,
+      device_options=({"device": "CPU", "hardware": {"kind": "CPU", "name": "Test CPU"}},
+                      {"device": "CUDA:0", "hardware": hardware, "minimum_contribution_bytes": 256 * 1024 ** 2}),
+      worker_factory=lambda device: configured_worker)
+    server.start()
+    client = NodeClient(self.spec, server.endpoint)
+    try:
+      with patch("pool.node.nvidia_memory_usage", return_value=({812: 400 * 1024 ** 2}, [
+        {"index": 0, "device_id": "gpu-0", "name": "Test GPU", "free_bytes": 3 * 1024 ** 3}])):
+        health = client.health()
+        ref = SessionRef(self.spec.address, health.worker_instance, "busy-config", "busy-config", 0)
+        self.assertTrue(client.open_session(OpenSession(ref, 1, 4, monotonic_ns() + MAX_SESSION_NS)))
+        with self.assertRaisesRegex(StageError, "active inference"):
+          client.configure("CPU", 0)
+        client.close_session(ref)
+    finally:
+      server.shutdown()
 
   def test_non_loopback_client_requires_tls(self):
     endpoint = NodeEndpoint("192.0.2.10", 24120, "remote-node")

@@ -105,13 +105,16 @@ def worker_hardware(device: str) -> dict[str, str | int | None]:
     try:
       result = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"],
                               capture_output=True, text=True, check=True, timeout=5)
-      index, device_id, name, memory_mb = (part.strip() for part in result.stdout.splitlines()[0].split(",", 3))
+      device_index = device.partition(":")[2]
+      wanted_index = int(device_index) if device_index.isdigit() else 0
+      row = next(line for line in result.stdout.splitlines() if line.split(",", 1)[0].strip() == str(wanted_index))
+      index, device_id, name, memory_mb = (part.strip() for part in row.split(",", 3))
       memory_bytes = int(memory_mb) * 1024 * 1024
       memory_gb = memory_bytes / (1024 ** 3)
       return {"kind": "GPU", "name": name, "index": int(index), "device_id": device_id,
               "capacity_bytes": memory_bytes,
               "label": f"GPU · {device} · {name} · {memory_gb:.1f} GB VRAM"}
-    except (FileNotFoundError, IndexError, ValueError, subprocess.SubprocessError):
+    except (FileNotFoundError, IndexError, StopIteration, ValueError, subprocess.SubprocessError):
       return {"kind": "GPU", "name": "CUDA device", "label": f"GPU · {device} · CUDA device"}
   return {"kind": kind, "name": device, "label": f"{kind} · {device}"}
 

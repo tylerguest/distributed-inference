@@ -316,6 +316,21 @@
     .budget-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
     .budget-actions small { color: var(--muted); font-size: 8px; }
     .budget-note { margin: 10px 0 0; color: var(--faint); font-size: 8px; line-height: 1.5; }
+    .node-budget-list { display: grid; gap: 10px; }
+    .node-budget-card { padding: 11px; border: 1px solid var(--line); border-radius: 11px; background: var(--canvas); }
+    .node-budget-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .node-budget-head strong { display: block; font-size: 10px; }
+    .node-budget-head small, .node-budget-detail { color: var(--muted); font-size: 8px; line-height: 1.5; }
+    .node-budget-fields { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(120px, 1fr); gap: 9px; margin-top: 10px; }
+    .node-budget-fields label { display: grid; gap: 4px; color: var(--muted); font-size: 8px; font-weight: 700; }
+    .node-device-select { width: 100%; min-height: 30px; padding: 5px 7px; border: 1px solid var(--line);
+      border-radius: 7px; color: var(--ink); background: var(--panel); font: inherit; font-size: 9px; }
+    .node-budget-card .budget-range { margin: 5px 0 2px; }
+    .node-budget-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    .node-budget-actions .button { min-height: 29px; padding: 6px 9px; font-size: 8px; }
+    .node-budget-actions small { color: var(--muted); font-size: 8px; }
+    .node-budget-empty { padding: 10px; border-radius: 9px; color: var(--muted); background: var(--canvas); font-size: 9px; }
+    .node-budget-list[hidden] { display: none; }
     .model-state {
       flex: none;
       display: inline-flex;
@@ -766,18 +781,21 @@
                 <span class="badge" id="contributionBadge">Checking</span>
               </div>
               <div class="panel-body">
-                <div class="budget-row">
-                  <label for="vramBudget">Pool VRAM budget</label>
-                  <strong id="budgetValue">—</strong>
+                <div id="localBudgetControls">
+                  <div class="budget-row">
+                    <label for="vramBudget">Pool VRAM budget</label>
+                    <strong id="budgetValue">—</strong>
+                  </div>
+                  <input class="budget-range" id="vramBudget" type="range" min="0" max="0" step="1" value="0" disabled>
+                  <div class="budget-scale"><span>0 MiB · CPU only</span><span id="budgetMaxLabel">No GPU</span></div>
+                  <div class="budget-plan" id="budgetPlan">Checking model fit…</div>
+                  <div class="budget-actions">
+                    <button class="button primary" id="applyBudget" type="button" disabled>Apply budget</button>
+                    <small id="budgetStatus">Waiting for gateway</small>
+                  </div>
+                  <p class="budget-note">Leaves 512 MiB of available VRAM for the OS and other apps. Changes apply only when the route is idle.</p>
                 </div>
-                <input class="budget-range" id="vramBudget" type="range" min="0" max="0" step="1" value="0" disabled>
-                <div class="budget-scale"><span>0 MiB · CPU only</span><span id="budgetMaxLabel">No GPU</span></div>
-                <div class="budget-plan" id="budgetPlan">Checking model fit…</div>
-                <div class="budget-actions">
-                  <button class="button primary" id="applyBudget" type="button" disabled>Apply budget</button>
-                  <small id="budgetStatus">Waiting for gateway</small>
-                </div>
-                <p class="budget-note">Leaves 512 MiB of available VRAM for the OS and other apps. Changes apply only when the route is idle.</p>
+                <div class="node-budget-list" id="directNodeControls" hidden></div>
               </div>
             </section>
             <section class="panel" id="route" aria-labelledby="routeHeading">
@@ -862,7 +880,8 @@
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script>
-    const state = { status: null, conversation: [], busy: false, budgetDraft: null, configuringBudget: false };
+    const state = { status: null, conversation: [], busy: false, budgetDraft: null, configuringBudget: false,
+      nodeDrafts: {}, configuringNode: null };
     const MIB = 1024 ** 2;
     const el = (id) => document.getElementById(id);
     const log = el("chatLog");
@@ -940,29 +959,194 @@
       }
     }
 
+    function renderNodeControls(data) {
+      const container = el("directNodeControls");
+      container.replaceChildren();
+      const workers = data.workers.filter((worker) => worker.node_id);
+      if (!workers.length) {
+        const empty = document.createElement("div");
+        empty.className = "node-budget-empty";
+        empty.textContent = "No connected nodes were found in this route.";
+        container.append(empty);
+        return;
+      }
+      for (const worker of workers) {
+        const card = document.createElement("div");
+        card.className = "node-budget-card";
+        const heading = document.createElement("div");
+        heading.className = "node-budget-head";
+        const identity = document.createElement("div");
+        const name = document.createElement("strong");
+        name.textContent = worker.node_id;
+        const hardware = document.createElement("small");
+        hardware.textContent = worker.hardware?.label || worker.device || "Hardware unavailable";
+        identity.append(name, hardware);
+        const stateBadge = document.createElement("span");
+        stateBadge.className = `badge ${worker.status === "offline" ? "offline" : ""}`;
+        stateBadge.textContent = worker.status === "offline" ? "Offline" : worker.supports_configuration ? "Configurable" : "Update needed";
+        heading.append(identity, stateBadge);
+        card.append(heading);
+
+        if (!worker.supports_configuration || !worker.device_options?.length || worker.status === "offline") {
+          const note = document.createElement("div");
+          note.className = "node-budget-detail";
+          note.textContent = worker.status === "offline" ? "Node must be online to configure its hardware." :
+            "Update this node to enable hardware and contribution controls from the dashboard.";
+          card.append(note);
+          container.append(card);
+          continue;
+        }
+
+        const currentBudget = Math.ceil((worker.gpu_contribution_bytes || 0) / MIB);
+        const draft = state.nodeDrafts[worker.node_id] || { device: worker.device,
+          budgetMib: currentBudget };
+        const options = worker.device_options;
+        const selectedOption = options.find((option) => option.device === draft.device) || options[0];
+        if (selectedOption.device !== draft.device) draft.device = selectedOption.device;
+        const gpu = selectedOption.device.startsWith("CUDA");
+        const minimum = gpu ? Math.ceil((selectedOption.minimum_contribution_bytes || 0) / MIB) : 0;
+        const maximum = gpu ? Math.floor((selectedOption.max_contribution_bytes || 0) / MIB) : 0;
+        if (draft.device !== worker.device && gpu && draft.budgetMib === 0) draft.budgetMib = minimum;
+        draft.budgetMib = gpu ? Math.max(minimum, Math.min(maximum || minimum, draft.budgetMib || minimum)) : 0;
+        state.nodeDrafts[worker.node_id] = draft;
+
+        const fields = document.createElement("div");
+        fields.className = "node-budget-fields";
+        const deviceLabel = document.createElement("label");
+        deviceLabel.textContent = "Hardware for this range";
+        const select = document.createElement("select");
+        select.className = "node-device-select";
+        select.setAttribute("aria-label", `Hardware for ${worker.node_id}`);
+        for (const option of options) {
+          const item = document.createElement("option");
+          item.value = option.device;
+          item.textContent = option.hardware?.label || option.device;
+          select.append(item);
+        }
+        select.value = draft.device;
+        deviceLabel.append(select);
+
+        const budgetLabel = document.createElement("label");
+        budgetLabel.textContent = "Maximum pool contribution";
+        const value = document.createElement("strong");
+        value.textContent = gpu ? formatBudget(draft.budgetMib) : "CPU · 0 MiB";
+        budgetLabel.append(value);
+        fields.append(deviceLabel, budgetLabel);
+        card.append(fields);
+
+        const slider = document.createElement("input");
+        slider.className = "budget-range";
+        slider.type = "range";
+        slider.min = String(minimum);
+        slider.max = String(Math.max(minimum, maximum));
+        slider.step = "64";
+        slider.value = String(draft.budgetMib);
+        slider.disabled = !gpu || maximum < minimum || data.active_requests > 0 || state.configuringNode !== null;
+        slider.setAttribute("aria-label", `${worker.node_id} maximum VRAM contribution in MiB`);
+        card.append(slider);
+
+        const limits = document.createElement("div");
+        limits.className = "budget-scale";
+        const minimumLabel = document.createElement("span");
+        minimumLabel.textContent = gpu ? `${formatBudget(minimum)} required for this range` : "CPU uses no GPU budget";
+        const maximumLabel = document.createElement("span");
+        maximumLabel.textContent = gpu ? `${formatBudget(maximum)} safe maximum` : "No VRAM contribution";
+        limits.append(minimumLabel, maximumLabel);
+        card.append(limits);
+
+        const details = document.createElement("div");
+        details.className = "node-budget-detail";
+        details.textContent = draft.device === worker.device && gpu ?
+          `Currently using ${formatBytes(worker.memory?.gpu_vram_bytes)} VRAM. Applying a hardware change reloads this range.` :
+          "Applying a hardware change reloads this range after inference is idle.";
+        card.append(details);
+
+        const actions = document.createElement("div");
+        actions.className = "node-budget-actions";
+        const button = document.createElement("button");
+        button.className = "button primary";
+        button.type = "button";
+        button.textContent = state.configuringNode === worker.node_id ? "Applying…" : "Apply to node";
+        const unchanged = draft.device === worker.device && draft.budgetMib === currentBudget;
+        button.disabled = unchanged || maximum < minimum && gpu || data.active_requests > 0 || state.configuringNode !== null;
+        button.addEventListener("click", () => applyNodeConfig(worker.node_id));
+        const status = document.createElement("small");
+        status.textContent = data.active_requests ? "Wait for inference to finish" :
+          state.configuringNode === worker.node_id ? "Reloading node range…" : "Budget is a maximum, not reserved VRAM";
+        actions.append(button, status);
+        card.append(actions);
+
+        select.addEventListener("change", () => {
+          const next = options.find((option) => option.device === select.value);
+          const nextGpu = next?.device.startsWith("CUDA") || false;
+          const nextMinimum = nextGpu ? Math.ceil((next.minimum_contribution_bytes || 0) / MIB) : 0;
+          const nextMaximum = nextGpu ? Math.floor((next.max_contribution_bytes || 0) / MIB) : 0;
+          const nextBudget = nextGpu ? Math.max(nextMinimum, Math.min(nextMaximum || nextMinimum, draft.budgetMib || nextMinimum)) : 0;
+          state.nodeDrafts[worker.node_id] = { device: select.value, budgetMib: nextBudget };
+          renderNodeControls(data);
+        });
+        slider.addEventListener("input", () => {
+          draft.budgetMib = Number(slider.value);
+          value.textContent = formatBudget(draft.budgetMib);
+          button.disabled = false;
+        });
+        container.append(card);
+      }
+      const note = document.createElement("p");
+      note.className = "budget-note";
+      note.textContent = "Pool total adds the contribution limits from GPU nodes. Actual VRAM use is shown on each worker.";
+      container.append(note);
+    }
+
     function renderContribution(data) {
+      const directNodeRoute = data.transport === "direct P2P nodes";
+      el("localBudgetControls").hidden = directNodeRoute;
+      el("directNodeControls").hidden = !directNodeRoute;
+      if (directNodeRoute) {
+        el("contributionDescription").textContent = "Choose a device and contribution limit for each node in this Pool.";
+        el("contributionBadge").textContent = state.configuringNode ? "Applying" : "Node settings";
+        el("contributionBadge").className = `badge ${state.configuringNode ? "busy" : ""}`;
+        renderNodeControls(data);
+        return;
+      }
       const contribution = data.contribution || {};
       const slider = el("vramBudget");
-      const directNodeRoute = data.transport === "direct P2P nodes";
       const maximum = Math.floor((contribution.max_budget_bytes || 0) / MIB);
       const selected = Math.ceil((contribution.budget_bytes || 0) / MIB);
-      el("contributionDescription").textContent = directNodeRoute ?
-        "GPU workers declare their contribution amount when each node starts." :
-        "Set the maximum VRAM this Pool can use on your GPU.";
+      el("contributionDescription").textContent = "Set the maximum VRAM this Pool can use on your GPU.";
       slider.max = String(maximum);
       if (state.budgetDraft === null) slider.value = String(Math.min(selected, maximum));
       slider.disabled = !contribution.enabled || maximum === 0 || state.configuringBudget || data.active_requests > 0;
-      el("budgetMaxLabel").textContent = maximum ? `${formatBudget(maximum)} selectable` :
-        data.transport === "direct P2P nodes" ? "Managed by node owners" : "No safe VRAM budget";
+      el("budgetMaxLabel").textContent = maximum ? `${formatBudget(maximum)} selectable` : "No safe VRAM budget";
       const busy = data.active_requests > 0 || state.configuringBudget;
       el("applyBudget").disabled = slider.disabled || busy || Number(slider.value) === selected;
       el("contributionBadge").textContent = state.configuringBudget ? "Applying" : busy ? "Wait for idle" : "Local only";
       el("contributionBadge").className = `badge ${busy ? "busy" : ""}`;
       el("budgetStatus").textContent = state.configuringBudget ? "Rebuilding worker route…" :
-        directNodeRoute ? "Set each amount on its node" : data.active_requests ? "Finish the active request first" :
-        contribution.current_exceeds_available ?
+        data.active_requests ? "Finish the active request first" : contribution.current_exceeds_available ?
           "Current route is loaded; available headroom is lower" : "Current route stays active until applied";
       updateBudgetPreview();
+    }
+
+    async function applyNodeConfig(nodeId) {
+      const draft = state.nodeDrafts[nodeId];
+      if (!draft || state.configuringNode || !state.status) return;
+      state.configuringNode = nodeId;
+      renderContribution(state.status);
+      try {
+        const response = await fetch("/api/node-config", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ node_id: nodeId, device: draft.device, budget_mib: draft.budgetMib }) });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error?.message || `Node update failed with HTTP ${response.status}`);
+        delete state.nodeDrafts[nodeId];
+        state.configuringNode = null;
+        renderStatus(result);
+        showToast(`${nodeId} settings applied`);
+      } catch (error) {
+        state.configuringNode = null;
+        renderContribution(state.status);
+        showToast(error.message);
+      }
     }
 
     async function applyBudget() {

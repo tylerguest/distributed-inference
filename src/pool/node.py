@@ -4,6 +4,7 @@ import argparse
 from dataclasses import asdict, replace
 import ipaddress
 import json
+from math import prod
 import os
 from pathlib import Path
 import socket
@@ -11,7 +12,7 @@ import socketserver
 import ssl
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic_ns
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from pool.protocol import (
@@ -28,6 +29,8 @@ DEFAULT_PORT = 8765
 MAX_CHAIN_HOPS = 128
 DEFAULT_TIMEOUT = 30.0
 STATUS_TIMEOUT = 2.0
+CONFIGURATION_TIMEOUT = 120.0
+GPU_SAFETY_RESERVE_BYTES = 512 * 1024 ** 2
 
 def client_context(cert: Path, key: Path, ca: Path) -> ssl.SSLContext:
   """Create a client TLS context that verifies peers and presents this node's certificate."""
@@ -127,6 +130,29 @@ def _result(value: dict[str, Any], data: bytes) -> StepResult:
   return StepResult(_ref(value["ref"]), value["index"], value["next_position"], _payload(value["payload"], data),
                     value.get("replayed", False))
 
+def _stage_gpu_minimum(manifest: dict[str, Any], spec: StageSpec) -> int:
+  architecture = manifest["architecture"]
+  block_bytes = sum(prod(tensor["shape"]) * 2 for tensor in manifest["block_tensors"].values())
+  embedding = manifest["global_tensors"]["token_embd.weight"]
+  needs_embedding = spec.start_block == 0 or spec.end_block == architecture["block_count"]
+  embedding_bytes = prod(embedding["shape"]) * 2 if needs_embedding else 0
+  return 128 * 1024 ** 2 + (spec.end_block - spec.start_block) * block_bytes + embedding_bytes + \
+    spec.max_context * spec.kv_bytes_per_token
+
+def _node_device_options(current_device: str, current_hardware: dict[str, Any], minimum_bytes: int) -> tuple[dict[str, Any], ...]:
+  options: list[dict[str, Any]] = [{"device": "CPU", "hardware": worker_hardware("CPU"), "minimum_contribution_bytes": 0}]
+  _, gpus = nvidia_memory_usage()
+  for gpu in gpus:
+    index = int(gpu["index"])
+    device = current_device if gpu["device_id"] == current_hardware.get("device_id") else "CUDA" if index == 0 else f"CUDA:{index}"
+    if any(option["device"] == device for option in options):
+      continue
+    memory_gb = int(gpu["total_bytes"]) / (1024 ** 3)
+    hardware = {"kind": "GPU", "name": gpu["name"], "index": index, "device_id": gpu["device_id"],
+                "capacity_bytes": gpu["total_bytes"], "label": f"GPU {index} · {gpu['name']} · {memory_gb:.1f} GB VRAM"}
+    options.append({"device": device, "hardware": hardware, "minimum_contribution_bytes": minimum_bytes})
+  return tuple(options)
+
 def _connect(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float,
              allow_insecure_lan: bool = False) -> socket.socket:
   _check_tls(endpoint.host, tls_context, "client", allow_insecure_lan)
@@ -161,7 +187,8 @@ class NodeServer:
   def __init__(self, address: tuple[str, int], worker: StageWorker, node_id: str | None = None, device: str = "CPU",
                hardware: dict[str, Any] | None = None, server_context: ssl.SSLContext | None = None,
                client_context: ssl.SSLContext | None = None, timeout: float = DEFAULT_TIMEOUT,
-               allow_insecure_lan: bool = False, gpu_contribution_bytes: int | None = None):
+               allow_insecure_lan: bool = False, gpu_contribution_bytes: int | None = None,
+               device_options: tuple[dict[str, Any], ...] = (), worker_factory: Callable[[str], Any] | None = None):
     host, port = address
     if not host or type(port) is not int or not 0 <= port < 65536 or timeout <= 0:
       raise ValueError("node server needs a host, valid port, and positive timeout")
@@ -170,6 +197,9 @@ class NodeServer:
     _check_tls(host, server_context, "server", allow_insecure_lan)
     self.worker, self.device, self.hardware = worker, device, hardware or worker_hardware(device)
     self.gpu_contribution_bytes = gpu_contribution_bytes
+    self.worker_factory = worker_factory
+    self._worker_lock = Lock()
+    self.device_options = device_options or self._default_device_options()
     self.node_id = node_id or uuid4().hex
     if not self.node_id:
       raise ValueError("node ID must be nonempty")
@@ -217,6 +247,90 @@ class NodeServer:
     response, data = _rpc(endpoint, self.client_context, self.timeout, metadata, payload.data, self.allow_insecure_lan)
     return _result(response["result"], data)
 
+  def _default_device_options(self) -> tuple[dict[str, Any], ...]:
+    options = [{"device": "CPU", "hardware": worker_hardware("CPU")}]
+    if self.device.split(":", 1)[0].upper() == "CUDA":
+      options.append({"device": self.device, "hardware": self.hardware})
+    return tuple(options)
+
+  def _device_status(self) -> list[dict[str, Any]]:
+    processes, gpus = nvidia_memory_usage()
+    worker_pid = getattr(self.worker, "pid", os.getpid())
+    current_vram = processes.get(worker_pid, 0)
+    status = []
+    for option in self.device_options:
+      device = option["device"]
+      hardware = option["hardware"]
+      gpu = next((item for item in gpus if item["device_id"] == hardware.get("device_id")), None)
+      same_device = device == self.device
+      max_bytes = 0 if gpu is None else max(0, int(gpu["free_bytes"]) + (current_vram if same_device else 0) -
+                                              GPU_SAFETY_RESERVE_BYTES)
+      status.append({**option, "max_contribution_bytes": max_bytes,
+                     "current_vram_bytes": current_vram if same_device else 0})
+    return status
+
+  def _configure(self, device: str, budget_bytes: int) -> dict[str, Any]:
+    if self.worker_factory is None:
+      raise StageError("CONFIGURATION_UNAVAILABLE", "this node does not support dashboard configuration")
+    if type(budget_bytes) is not int or budget_bytes < 0:
+      raise StageError("INVALID_CONFIGURATION", "GPU contribution must be a nonnegative byte count")
+    option = next((item for item in self.device_options if item["device"] == device), None)
+    if option is None:
+      raise StageError("INVALID_CONFIGURATION", "selected device is not available on this node")
+    is_gpu = device.split(":", 1)[0].upper() == "CUDA"
+    if budget_bytes and not is_gpu:
+      raise StageError("INVALID_CONFIGURATION", "CPU nodes cannot declare a GPU contribution")
+    if is_gpu and budget_bytes == 0:
+      raise StageError("INVALID_CONFIGURATION", "GPU nodes need a positive contribution budget")
+
+    with self._worker_lock:
+      current_worker = self.worker
+      current_health = current_worker.health()
+      if current_health.active_sessions:
+        raise StageError("NODE_BUSY", "finish active inference before changing node hardware")
+      device_status = next(item for item in self._device_status() if item["device"] == device)
+      maximum = device_status["max_contribution_bytes"]
+      if is_gpu and budget_bytes > maximum:
+        raise StageError("BUDGET_TOO_LARGE", f"selected budget exceeds the safe limit of {maximum // 1024 ** 2} MiB")
+      minimum = int(option.get("minimum_contribution_bytes", 0))
+      if is_gpu and budget_bytes < minimum:
+        raise StageError("BUDGET_TOO_SMALL", f"this model range needs at least {minimum // 1024 ** 2} MiB")
+
+      if device == self.device:
+        current_vram = device_status["current_vram_bytes"]
+        if is_gpu and budget_bytes < current_vram:
+          raise StageError("BUDGET_TOO_SMALL", f"the loaded range currently uses {current_vram // 1024 ** 2} MiB")
+        self.gpu_contribution_bytes = budget_bytes if is_gpu else None
+        return {"device": self.device, "hardware": self.hardware,
+                "gpu_contribution_bytes": self.gpu_contribution_bytes}
+
+      old_device, old_budget = self.device, self.gpu_contribution_bytes
+      current_worker.shutdown()
+      try:
+        next_worker = self.worker_factory(device)
+        processes, _ = nvidia_memory_usage()
+        next_vram = processes.get(getattr(next_worker, "pid", -1), 0) if is_gpu else 0
+        if is_gpu and next_vram > budget_bytes:
+          next_worker.shutdown()
+          raise StageError("BUDGET_TOO_SMALL", f"the loaded range needs about {next_vram // 1024 ** 2} MiB")
+      except BaseException as error:
+        try:
+          restored_worker = self.worker_factory(old_device)
+        except BaseException as restore_error:
+          raise StageError("RECONFIGURE_FAILED", f"new worker failed and previous hardware could not be restored: {restore_error}") from error
+        self.worker = restored_worker
+        self.device, self.gpu_contribution_bytes = old_device, old_budget
+        self.hardware = restored_worker.hardware
+        if isinstance(error, StageError):
+          raise error
+        raise StageError("RECONFIGURE_FAILED", f"could not load the range on {device}: {error}") from error
+
+      self.worker, self.device = next_worker, device
+      self.hardware = next_worker.hardware
+      self.gpu_contribution_bytes = budget_bytes if is_gpu else None
+      return {"device": self.device, "hardware": self.hardware,
+              "gpu_contribution_bytes": self.gpu_contribution_bytes}
+
   def _handle(self, connection: socket.socket) -> None:
     from pool.worker import _recv
 
@@ -224,10 +338,19 @@ class NodeServer:
       request, data = _recv(connection)
       self._prune_session_deadlines()
       operation = request.get("op")
+      if operation == "configure":
+        connection.settimeout(max(self.timeout, CONFIGURATION_TIMEOUT))
       if operation == "health":
-        self._respond(connection, {"health": asdict(self.worker.health()), "node_id": self.node_id,
-                                   "spec": asdict(self.worker.spec), "device": self.device, "hardware": self.hardware,
-                                   "gpu_contribution_bytes": self.gpu_contribution_bytes})
+        with self._worker_lock:
+          self._respond(connection, {"health": asdict(self.worker.health()), "node_id": self.node_id,
+                                     "spec": asdict(self.worker.spec), "device": self.device, "hardware": self.hardware,
+                                     "gpu_contribution_bytes": self.gpu_contribution_bytes,
+                                     "device_options": self._device_status(),
+                                     "supports_configuration": self.worker_factory is not None})
+        return
+      if operation == "configure":
+        configured = self._configure(request.get("device"), request.get("gpu_contribution_bytes"))
+        self._respond(connection, configured)
         return
       if operation == "open":
         opened = _decode_open(request["opened"])
@@ -237,7 +360,8 @@ class NodeServer:
           if previous_expiry <= monotonic_ns():
             raise StageError("SESSION_UNAVAILABLE", "node session lease has expired")
           opened = replace(opened, expires_ns=previous_expiry)
-        created = self.worker.open_session(opened)
+        with self._worker_lock:
+          created = self.worker.open_session(opened)
         with self._deadline_lock:
           self._session_deadlines.setdefault(opened.ref, opened.expires_ns)
         self._respond(connection, {"opened": created})
@@ -250,7 +374,8 @@ class NodeServer:
           if session_expiry <= monotonic_ns():
             raise StageError("SESSION_UNAVAILABLE", "node session lease has expired")
           step = replace(step, deadline_ns=min(step.deadline_ns, session_expiry))
-        result = self.worker.step(step)
+        with self._worker_lock:
+          result = self.worker.step(step)
         hops = request.get("hops", []) if operation == "chain" else []
         if not isinstance(hops, list) or len(hops) > MAX_CHAIN_HOPS:
           raise StageError("INVALID_ROUTE", f"route can contain at most {MAX_CHAIN_HOPS} downstream nodes")
@@ -261,14 +386,16 @@ class NodeServer:
         return
       if operation in ("close", "cancel"):
         ref = _ref(request["ref"])
-        method = self.worker.close_session if operation == "close" else self.worker.cancel_session
-        method(ref)
+        with self._worker_lock:
+          method = self.worker.close_session if operation == "close" else self.worker.cancel_session
+          method(ref)
         with self._deadline_lock:
           self._session_deadlines.pop(ref, None)
         self._respond(connection, {})
         return
       if operation == "memory":
-        self._respond(connection, {"memory": self._memory_usage()})
+        with self._worker_lock:
+          self._respond(connection, {"memory": self._memory_usage()})
         return
       self._respond(connection, {}, error=StageError("UNKNOWN_OPERATION", "unknown node RPC operation"))
     except StageError as error:
@@ -296,9 +423,10 @@ class NodeServer:
         self._session_deadlines.pop(ref, None)
 
   def _memory_usage(self) -> dict[str, Any]:
-    process = process_memory_usage(os.getpid())
+    worker_pid = getattr(self.worker, "pid", os.getpid())
+    process = process_memory_usage(worker_pid)
     gpu_processes, devices = nvidia_memory_usage()
-    return {"pid": os.getpid(), **process, "gpu_vram_bytes": gpu_processes.get(os.getpid()), "gpus": devices}
+    return {"pid": worker_pid, **process, "gpu_vram_bytes": gpu_processes.get(worker_pid), "gpus": devices}
 
   def serve_forever(self) -> None:
     with self._lifecycle_lock:
@@ -352,6 +480,10 @@ class NodeServer:
     if thread is not None and thread is not current_thread() and thread.is_alive():
       thread.join(timeout=self.timeout)
     self._server.server_close()
+    with self._worker_lock:
+      shutdown = getattr(self.worker, "shutdown", None)
+      if callable(shutdown):
+        shutdown()
     with self._lifecycle_lock:
       self._closed = True
 
@@ -377,6 +509,8 @@ class NodeClient:
     self.allow_insecure_lan = allow_insecure_lan
     self.node_id, self.device, self.hardware = endpoint.node_id, "unknown", {}
     self.gpu_contribution_bytes: int | None = None
+    self.device_options: list[dict[str, Any]] = []
+    self.supports_configuration = False
     self._open_lock = Lock()
     self._opened: dict[SessionRef, tuple[OpenSession, dict[str, Any], bool | None]] = {}
 
@@ -408,7 +542,27 @@ class NodeClient:
       raise StageError("INVALID_HEALTH", "remote node reported an invalid GPU contribution")
     self.node_id, self.device, self.hardware = response["node_id"], response["device"], response["hardware"]
     self.gpu_contribution_bytes = gpu_contribution_bytes
+    options = response.get("device_options", [])
+    if not isinstance(options, list) or any(not isinstance(item, dict) or not isinstance(item.get("device"), str)
+                                            for item in options):
+      raise StageError("INVALID_HEALTH", "remote node reported invalid device options")
+    self.device_options = options
+    self.supports_configuration = response.get("supports_configuration") is True
     return WorkerHealth(**response["health"])
+
+  def configure(self, device: str, gpu_contribution_bytes: int) -> dict[str, Any]:
+    if not self.supports_configuration:
+      raise StageError("CONFIGURATION_UNAVAILABLE", "remote node does not support dashboard configuration")
+    response, _ = self._rpc({"op": "configure", "device": device,
+                             "gpu_contribution_bytes": gpu_contribution_bytes},
+                            timeout=max(self.timeout, CONFIGURATION_TIMEOUT))
+    if response.get("device") != device or not isinstance(response.get("hardware"), dict):
+      raise StageError("INVALID_CONFIGURATION", "remote node returned invalid configuration metadata")
+    contribution = response.get("gpu_contribution_bytes")
+    if contribution is not None and (type(contribution) is not int or contribution < 0):
+      raise StageError("INVALID_CONFIGURATION", "remote node returned an invalid GPU contribution")
+    self.device, self.hardware, self.gpu_contribution_bytes = device, response["hardware"], contribution
+    return response
 
   def open_session(self, opened: OpenSession) -> bool:
     with self._open_lock:
@@ -494,28 +648,40 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     digest = check_manifest(manifest_path, model_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     add_tinygrad_path(manifest["tinygrad_commit"])
-    from pool.runtime import _stage_worker, cpu_specs, load_range
-    from tinygrad import Device
+    from pool.runtime import cpu_specs
+    from pool.worker import start_worker
 
     specs = cpu_specs(manifest, digest)
     if not 0 <= args.range_index < len(specs):
       raise ValueError(f"range index must be between 0 and {len(specs) - 1}")
     spec = specs[args.range_index]
+    worker = start_worker(model_path, spec, device=args.device)
+    hardware = worker.hardware
     gpu_contribution_bytes = None
-    if args.gpu_contribution_mib is not None:
-      hardware = worker_hardware(args.device)
-      capacity = hardware.get("capacity_bytes")
-      gpu_contribution_bytes = args.gpu_contribution_mib * 1024 ** 2
-      if type(capacity) is int and gpu_contribution_bytes > capacity:
-        parser.error(f"--gpu-contribution-mib exceeds the {capacity // 1024 ** 2} MiB capacity of this GPU")
-    model = load_range(model_path, spec.start_block, spec.end_block, spec.max_context, Device.DEFAULT)
-    worker = _stage_worker(model, spec)
+    minimum_gpu_bytes = _stage_gpu_minimum(manifest, spec)
+    if args.device.upper().startswith("CUDA"):
+      processes, gpus = nvidia_memory_usage()
+      current_vram = processes.get(worker.pid, minimum_gpu_bytes)
+      gpu = next((item for item in gpus if item["device_id"] == hardware.get("device_id")), None)
+      maximum = 0 if gpu is None else max(0, int(gpu["free_bytes"]) + current_vram - GPU_SAFETY_RESERVE_BYTES)
+      gpu_contribution_bytes = max(current_vram, minimum_gpu_bytes) if args.gpu_contribution_mib is None else \
+        args.gpu_contribution_mib * 1024 ** 2
+      if gpu_contribution_bytes < current_vram or gpu_contribution_bytes < minimum_gpu_bytes:
+        worker.shutdown()
+        parser.error(f"GPU contribution must be at least {max(current_vram, minimum_gpu_bytes) // 1024 ** 2} MiB for this range")
+      if gpu_contribution_bytes > maximum:
+        worker.shutdown()
+        parser.error(f"GPU contribution exceeds the current safe limit of {maximum // 1024 ** 2} MiB")
+    device_options = _node_device_options(args.device, hardware, minimum_gpu_bytes)
+    def worker_factory(device):
+      return start_worker(model_path, spec, device=device)
     local_server_context = server_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     local_client_context = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     node = NodeServer((args.host, args.port), worker, node_id=args.node_id, device=args.device,
-                      hardware=worker_hardware(args.device), server_context=local_server_context,
+                      hardware=hardware, server_context=local_server_context,
                       client_context=local_client_context, allow_insecure_lan=args.allow_insecure_lan,
-                      gpu_contribution_bytes=gpu_contribution_bytes)
+                      gpu_contribution_bytes=gpu_contribution_bytes, device_options=device_options,
+                      worker_factory=worker_factory)
     print(f"Pool node {node.node_id} serving {spec.address.range_id} ({spec.start_block}:{spec.end_block}) "
           f"at {node.address[0]}:{node.address[1]} on {args.device}", flush=True)
     try:
@@ -540,7 +706,7 @@ def main() -> int:
   serve.add_argument("--port", type=int, default=DEFAULT_PORT, help="listen port")
   serve.add_argument("--node-id", default=None, help="stable node identity; defaults to a random ID for this process")
   serve.add_argument("--device", default="CPU", help="tinygrad device, such as CPU or CUDA:PTX")
-  serve.add_argument("--gpu-contribution-mib", type=int, help="declare the VRAM this node contributes, in MiB")
+  serve.add_argument("--gpu-contribution-mib", type=int, help="maximum VRAM contribution budget for this GPU node, in MiB")
   serve.add_argument("--tls-ca", type=Path, help="CA certificate used to authenticate peers")
   serve.add_argument("--tls-cert", type=Path, help="this node's TLS certificate")
   serve.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")

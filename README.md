@@ -130,13 +130,16 @@ loads only its assigned range. On a computer with a working NVIDIA driver, add `
 ```
 
 The shortcut checks for `nvidia-smi` first. For another tinygrad backend, pass its name with `--device`, such as `--device CUDA:PTX`.
-To declare how much VRAM this node contributes to the pool total, set the amount at startup:
+The dashboard now lets you select CPU or an available NVIDIA GPU for each supported node and set that node's contribution limit. A hardware change
+reloads the node's assigned range after inference is idle. Older running nodes need the updated node code before these controls appear. You can also set
+an initial GPU contribution at startup:
 
 ```bash
 ./scripts/start_node.sh 1 --gpu --gpu-contribution-mib 1024
 ```
 
-The dashboard sums these declared contributions. It reports actual worker VRAM use separately in each node card.
+The dashboard sums node contribution limits and reports actual worker VRAM use separately. A contribution is an upper budget for the assigned range, not
+reserved memory: the loaded range may use less than the selected amount.
 
 On the gateway computer, start range 0 in one terminal. This example uses its NVIDIA GPU; omit `--gpu` to run on CPU:
 
@@ -163,7 +166,7 @@ PYTHONPATH=src python3 -u -m pool.gateway --host 127.0.0.1 --port 8001
 ```
 
 Open the user dashboard at `http://127.0.0.1:8001/`. It shows the configured worker ranges, each worker's detected hardware, live process status and memory,
-recent stage or end-to-end route timing, a VRAM contribution slider, and a chat panel that streams through the same API. `GET /api/status` supplies runtime details.
+recent stage or end-to-end route timing, GPU contribution controls, and a chat panel that streams through the same API. `GET /api/status` supplies runtime details.
 The dashboard labels the local worker route accurately; there is no central catalog or public peer discovery behind it yet. Pass `--shards 30` to launch one
 worker process per SmolLM2 block instead of the default two. Add `--gpu-workers 1` to run the first range on CUDA while the other 29 use CPU.
 The summary shows summed worker PSS and the applied Pool VRAM budget; its secondary label reports observed GPU use or estimated route use.

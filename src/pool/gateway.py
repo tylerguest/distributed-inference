@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 from math import prod
 import os
@@ -461,6 +462,34 @@ class PoolGateway:
       self._route_lock.release()
     return self.status()
 
+  def configure_node(self, node_id: str, device: str, budget_mib: int) -> dict[str, Any]:
+    if not isinstance(node_id, str) or not node_id or not isinstance(device, str) or not device:
+      raise GatewayError("node_id and device must be nonempty strings", status=400, code="invalid_request")
+    if type(budget_mib) is not int or budget_mib < 0:
+      raise GatewayError("budget_mib must be a nonnegative integer", param="budget_mib")
+    if not self._route_lock.acquire(blocking=False):
+      raise GatewayError("the worker route is already being reconfigured", status=409, code="route_busy")
+    try:
+      with self._status_lock:
+        if self._active_requests:
+          raise GatewayError("finish the active request before changing node hardware", status=409, code="route_busy")
+      worker = next((item for item in self.route.workers if getattr(item, "node_id", None) == node_id), None)
+      if worker is None or not getattr(worker, "is_node", False):
+        raise GatewayError("node is not part of the active Pool route", status=404, code="node_not_found")
+      configure = getattr(worker, "configure", None)
+      if not callable(configure):
+        raise GatewayError("node needs an update before dashboard configuration is available", status=503,
+                           code="configuration_unavailable")
+      try:
+        configure(device, budget_mib * MIB)
+      except StageError as error:
+        invalid = {"INVALID_CONFIGURATION", "BUDGET_TOO_LARGE", "BUDGET_TOO_SMALL"}
+        status = 409 if error.code == "NODE_BUSY" else 400 if error.code in invalid else 503
+        raise GatewayError(str(error), status=status, code=error.code) from error
+    finally:
+      self._route_lock.release()
+    return self.status()
+
   def status(self) -> dict[str, Any]:
     with self._route_lock:
       route, gpu_budget_bytes, route_builder, manifest = self.route, self.gpu_budget_bytes, self.route_builder, self.manifest
@@ -518,6 +547,10 @@ class PoolGateway:
         "start_block": spec.start_block, "end_block": spec.end_block,
         "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
         "gpu_contribution_bytes": gpu_contribution_bytes,
+        "supports_configuration": getattr(worker, "supports_configuration", False),
+        "device_options": getattr(worker, "device_options", []),
+        "gpu_contribution_max_bytes": next((option.get("max_contribution_bytes", 0)
+          for option in getattr(worker, "device_options", []) if option.get("device") == device), 0),
         "hardware": getattr(worker, "hardware", {"label": device}),
         "status": "busy" if loaded and active_requests else
         "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
@@ -836,6 +869,24 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
 
   def do_POST(self) -> None:
     path = self.path.partition("?")[0]
+    if path == "/api/node-config":
+      try:
+        address = ipaddress.ip_address(self.client_address[0])
+      except ValueError:
+        address = None
+      if address is None or not (address.is_loopback or address.is_private or address.is_link_local):
+        self._send_error(GatewayError("node configuration is limited to this computer and its private LAN",
+                                      status=403, code="local_only"))
+        return
+      try:
+        body = self._read_body()
+        if not isinstance(body, dict):
+          raise GatewayError("request body must be a JSON object")
+        self._send_json(self.server.service.configure_node(body.get("node_id"), body.get("device"),
+                                                           body.get("budget_mib")))
+      except GatewayError as error:
+        self._send_error(error)
+      return
     if path == "/api/contribution":
       if self.client_address[0] not in ("127.0.0.1", "::1"):
         self._send_error(GatewayError("VRAM contribution settings are local-only", status=403, code="local_only"))

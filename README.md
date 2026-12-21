@@ -122,21 +122,24 @@ git clone https://github.com/tylerguest/distributed-inference.git && cd distribu
 ```
 
 The script creates `.venv`, fetches and checks out Pool's pinned tinygrad revision, downloads SmolLM2 on first run, and starts range 1 as `node-b`. The Pool
-repository is private, so sign in to GitHub first. Run `./scripts/start_node.sh 0` on the gateway computer to start its `node-a` range. Each computer still needs
-the full GGUF file; each node loads only its assigned range.
+repository is private, so sign in to GitHub first. It prints the LAN IP and opens the node on the LAN. Each computer still needs the full GGUF file; each node
+loads only its assigned range.
 
-To join over Wi-Fi, put the computer's three trusted LAN certificate files in `.node-certs/` as `pool-ca.crt`, `node.crt`, and `node.key`, then run the same
-command. The script detects the bundle, enables mutual TLS, and listens for the peer on the LAN. The certificate must include the node computer's LAN IP.
-
-On the gateway computer, point the `final` range in `examples/lan-route.json` at the new node's LAN IP, then start the gateway with its own trusted certificate:
+On the gateway computer, start range 0 in one terminal:
 
 ```bash
-PYTHONPATH=src .venv/bin/python -u -m pool.gateway --host 127.0.0.1 --port 8001 --route-config examples/lan-route.json \
-  --tls-ca .node-certs/pool-ca.crt --tls-cert .node-certs/node.crt --tls-key .node-certs/node.key
+./scripts/start_node.sh 0
 ```
 
-Allow port `8765` only from the trusted LAN. The current proof requires the full GGUF file on each machine and a manually configured two-range route; it does not yet
-provide automatic discovery, NAT traversal, model-piece seeding, or route repair.
+Then start the gateway in another terminal, using the LAN IP printed by Node B:
+
+```bash
+./scripts/start_lan_gateway.sh 192.168.4.37
+```
+
+The gateway writes the two-node route and opens the dashboard on port 8002. This development command sends inference data without encryption, so use it only on
+a trusted LAN. Tailscale and certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or
+route repair.
 
 ## OpenAI-compatible Pool gateway
 

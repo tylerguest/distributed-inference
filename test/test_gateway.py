@@ -459,7 +459,7 @@ class TestNodeRoute(unittest.TestCase):
   def node_entry(range_id, node_id):
     return {"range_id": range_id, "host": "127.0.0.1", "port": 8800, "node_id": node_id}
 
-  def route_from(self, config, clients):
+  def route_from(self, config, clients, allow_insecure_lan=False):
     with tempfile.TemporaryDirectory() as directory:
       path = Path(directory) / "route.json"
       path.write_text(json.dumps(config))
@@ -482,13 +482,14 @@ class TestNodeRoute(unittest.TestCase):
       runtime.InProcessCoordinator = FakeCoordinator
       runtime.cpu_specs = fake_cpu_specs
 
-      def node_client(spec, endpoint, tls_context=None):
-        client = SimpleNamespace(spec=spec, endpoint=endpoint, tls_context=tls_context)
+      def node_client(spec, endpoint, tls_context=None, allow_insecure_lan=False):
+        client = SimpleNamespace(spec=spec, endpoint=endpoint, tls_context=tls_context,
+                                 allow_insecure_lan=allow_insecure_lan)
         clients.append(client)
         return client
 
       with patch.dict(sys.modules, {"pool.runtime": runtime}):
-        return _node_route(path, self.manifest, self.digest, node_client, None)
+        return _node_route(path, self.manifest, self.digest, node_client, None, allow_insecure_lan)
 
   def test_manifest_digest_mismatch_is_rejected(self):
     config = {"manifest_digest": "different-digest", "nodes": []}
@@ -518,6 +519,14 @@ class TestNodeRoute(unittest.TestCase):
     self.assertEqual([client.endpoint.node_id for client in clients], ["peer-first", "peer-final"])
     self.assertEqual([worker.spec.address.range_id for worker in route.workers], ["first", "final"])
     self.assertEqual([worker.endpoint.node_id for worker in route.workers], ["peer-first", "peer-final"])
+
+  def test_insecure_lan_mode_is_passed_to_remote_clients(self):
+    config = {"manifest_digest": self.digest, "nodes": [
+      self.node_entry("first", "peer-first"), self.node_entry("final", "peer-final"),
+    ]}
+    clients = []
+    route = self.route_from(config, clients, allow_insecure_lan=True)
+    self.assertTrue(all(client.allow_insecure_lan for client in route.workers))
 
 if __name__ == "__main__":
   unittest.main()

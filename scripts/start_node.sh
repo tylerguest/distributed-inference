@@ -78,7 +78,17 @@ if [[ -f "$tls_dir/pool-ca.crt" && -f "$tls_dir/node.crt" && -f "$tls_dir/node.k
   node_args+=(--host 0.0.0.0 --tls-ca "$tls_dir/pool-ca.crt" --tls-cert "$tls_dir/node.crt" --tls-key "$tls_dir/node.key")
   echo "Starting LAN node with mutual TLS."
 else
-  echo "No LAN certificate bundle found; starting on this computer only."
+  lan_ip="$(ip -o -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}')"
+  if [[ -z "$lan_ip" ]]; then
+    lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  fi
+  if [[ -z "$lan_ip" ]]; then
+    echo "Could not find this computer's LAN IP. Pass a network address with --host." >&2
+    exit 1
+  fi
+  node_args+=(--host "$lan_ip" --allow-insecure-lan)
+  echo "Starting an unencrypted LAN node for development; use only on a trusted network."
+  echo "LAN address: $lan_ip (port 8765 unless overridden)."
 fi
 
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"

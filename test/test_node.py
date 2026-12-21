@@ -88,6 +88,19 @@ class TestNodeClientServer(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "TLS"):
       NodeServer(("0.0.0.0", 0), self.worker, node_id="public-node")
 
+  def test_insecure_lan_mode_allows_non_loopback_node_links(self):
+    server = NodeServer(("0.0.0.0", 0), self.worker, node_id="lan-node", allow_insecure_lan=True)
+    try:
+      client = NodeClient(self.spec, NodeEndpoint("192.168.1.10", 24120, "lan-node"), allow_insecure_lan=True)
+      self.assertTrue(client.allow_insecure_lan)
+      self.assertTrue(server.allow_insecure_lan)
+    finally:
+      server.shutdown()
+
+  def test_insecure_lan_mode_rejects_public_peer_addresses(self):
+    with self.assertRaisesRegex(ValueError, "development LAN"):
+      NodeClient(self.spec, NodeEndpoint("8.8.8.8", 24120, "public-node"), allow_insecure_lan=True)
+
   def test_start_shutdown_races_finish_without_a_listening_socket(self):
     for iteration in range(5):
       worker = self.make_worker(self.spec, f"lifecycle-{iteration}")

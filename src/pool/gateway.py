@@ -67,7 +67,8 @@ def _node_tls_context(ca: Path | None, cert: Path | None, key: Path | None) -> s
   context.load_cert_chain(str(cert), str(key))
   return context
 
-def _node_route(path: Path, manifest: dict, digest: str, NodeClient: Any, tls_context: ssl.SSLContext | None) -> Any:
+def _node_route(path: Path, manifest: dict, digest: str, NodeClient: Any, tls_context: ssl.SSLContext | None,
+                allow_insecure_lan: bool = False) -> Any:
   from pool.runtime import InProcessCoordinator, cpu_specs
 
   config = json.loads(path.read_text())
@@ -90,7 +91,7 @@ def _node_route(path: Path, manifest: dict, digest: str, NodeClient: Any, tls_co
     if node is None:
       raise ValueError(f"node route is missing range '{spec.address.range_id}'")
     endpoint = NodeEndpoint(node.get("host", ""), node.get("port", 0), node.get("node_id", ""))
-    workers.append(NodeClient(spec, endpoint, tls_context=tls_context))
+    workers.append(NodeClient(spec, endpoint, tls_context=tls_context, allow_insecure_lan=allow_insecure_lan))
   return InProcessCoordinator(tuple(workers))
 
 @dataclass(frozen=True)
@@ -907,6 +908,7 @@ def main() -> int:
   parser.add_argument("--tls-ca", type=Path, help="trusted CA certificate for mutual TLS with P2P nodes")
   parser.add_argument("--tls-cert", type=Path, help="gateway certificate for mutual TLS with P2P nodes")
   parser.add_argument("--tls-key", type=Path, help="gateway private key for mutual TLS with P2P nodes")
+  parser.add_argument("--allow-insecure-lan", action="store_true", help="allow unencrypted P2P RPC on a trusted development LAN")
   parser.add_argument("--max-active-requests", type=int, default=1)
   parser.add_argument("--max-request-bytes", type=int, default=1_048_576)
   parser.add_argument("--default-max-tokens", type=int, default=32)
@@ -947,14 +949,18 @@ def main() -> int:
     maximum_budget = available_gpu_budget(gpus, 0)
     profile = gpu_plan(manifest, 2 ** 63 - 1)
     tls_context = _node_tls_context(args.tls_ca, args.tls_cert, args.tls_key)
+    if args.allow_insecure_lan and tls_context is not None:
+      parser.error("--allow-insecure-lan cannot be combined with TLS")
     if args.route_config is not None:
       if args.shards != 2 or args.gpu_workers or args.gpu_budget_mib is not None:
         parser.error("--route-config uses two node ranges and cannot be combined with local GPU options")
       from pool.node import NodeClient
-      route = _node_route(args.route_config, manifest, digest, NodeClient, tls_context)
+      route = _node_route(args.route_config, manifest, digest, NodeClient, tls_context, args.allow_insecure_lan)
       initial_budget, route_builder = 0, None
     elif tls_context is not None:
       parser.error("--tls-* options require --route-config")
+    elif args.allow_insecure_lan:
+      parser.error("--allow-insecure-lan requires --route-config")
     elif args.gpu_budget_mib is not None:
       if args.gpu_budget_mib < 0:
         parser.error("--gpu-budget-mib must be nonnegative")

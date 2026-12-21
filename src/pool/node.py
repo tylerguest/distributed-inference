@@ -55,9 +55,23 @@ def _is_loopback(host: str) -> bool:
       return False
     return bool(addresses) and all(ipaddress.ip_address(item[4][0]).is_loopback for item in addresses)
 
-def _check_tls(host: str, context: ssl.SSLContext | None, role: str) -> None:
-  if not _is_loopback(host) and context is None:
-    raise ValueError(f"TLS is required for non-loopback {role} links")
+def _is_lan_address(host: str) -> bool:
+  try:
+    addresses = (ipaddress.ip_address(host.strip("[]")),)
+  except ValueError:
+    try:
+      addresses = tuple(ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM))
+    except OSError:
+      return False
+  return bool(addresses) and all(address.is_private or address.is_link_local or address.is_loopback or address.is_unspecified
+                                 for address in addresses)
+
+def _check_tls(host: str, context: ssl.SSLContext | None, role: str, allow_insecure_lan: bool = False) -> None:
+  if context is not None or _is_loopback(host):
+    return
+  if allow_insecure_lan and _is_lan_address(host):
+    return
+  raise ValueError(f"TLS is required for non-loopback {role} links outside the development LAN")
 
 def _remaining(deadline_ns: int, now_ns: int | None = None) -> int:
   remaining = deadline_ns - (monotonic_ns() if now_ns is None else now_ns)
@@ -113,8 +127,9 @@ def _result(value: dict[str, Any], data: bytes) -> StepResult:
   return StepResult(_ref(value["ref"]), value["index"], value["next_position"], _payload(value["payload"], data),
                     value.get("replayed", False))
 
-def _connect(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float) -> socket.socket:
-  _check_tls(endpoint.host, tls_context, "client")
+def _connect(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float,
+             allow_insecure_lan: bool = False) -> socket.socket:
+  _check_tls(endpoint.host, tls_context, "client", allow_insecure_lan)
   connection = socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
   connection.settimeout(timeout)
   if tls_context is not None:
@@ -126,11 +141,11 @@ def _connect(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout
   return connection
 
 def _rpc(endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None, timeout: float,
-         metadata: dict[str, Any], data: bytes = b"") -> tuple[dict[str, Any], bytes]:
+         metadata: dict[str, Any], data: bytes = b"", allow_insecure_lan: bool = False) -> tuple[dict[str, Any], bytes]:
   from pool.worker import _recv
 
   try:
-    with _connect(endpoint, tls_context, timeout) as connection:
+    with _connect(endpoint, tls_context, timeout, allow_insecure_lan) as connection:
       _send(connection, metadata, data)
       response, payload = _recv(connection)
   except (OSError, TimeoutError, ssl.SSLError) as error:
@@ -145,16 +160,17 @@ class NodeServer:
 
   def __init__(self, address: tuple[str, int], worker: StageWorker, node_id: str | None = None, device: str = "CPU",
                hardware: dict[str, Any] | None = None, server_context: ssl.SSLContext | None = None,
-               client_context: ssl.SSLContext | None = None, timeout: float = DEFAULT_TIMEOUT):
+               client_context: ssl.SSLContext | None = None, timeout: float = DEFAULT_TIMEOUT,
+               allow_insecure_lan: bool = False):
     host, port = address
     if not host or type(port) is not int or not 0 <= port < 65536 or timeout <= 0:
       raise ValueError("node server needs a host, valid port, and positive timeout")
-    _check_tls(host, server_context, "server")
+    _check_tls(host, server_context, "server", allow_insecure_lan)
     self.worker, self.device, self.hardware = worker, device, hardware or worker_hardware(device)
     self.node_id = node_id or uuid4().hex
     if not self.node_id:
       raise ValueError("node ID must be nonempty")
-    self.client_context, self.timeout = client_context, timeout
+    self.client_context, self.timeout, self.allow_insecure_lan = client_context, timeout, allow_insecure_lan
     self._deadline_lock = Lock()
     self._session_deadlines: dict[SessionRef, int] = {}
     self._lifecycle_lock = Lock()
@@ -195,7 +211,7 @@ class NodeServer:
                remaining: tuple[tuple[NodeEndpoint, StepCall], ...]) -> StepResult:
     step = Step(call.ref, call.index, call.position, call.operation, payload, call.deadline_ns)
     metadata = {"op": "chain", "step": _encode_step(step), "hops": [_encode_call(peer, next_call) for peer, next_call in remaining]}
-    response, data = _rpc(endpoint, self.client_context, self.timeout, metadata, payload.data)
+    response, data = _rpc(endpoint, self.client_context, self.timeout, metadata, payload.data, self.allow_insecure_lan)
     return _result(response["result"], data)
 
   def _handle(self, connection: socket.socket) -> None:
@@ -349,17 +365,19 @@ class NodeClient:
   is_node = True
 
   def __init__(self, spec: StageSpec, endpoint: NodeEndpoint, tls_context: ssl.SSLContext | None = None,
-               timeout: float = DEFAULT_TIMEOUT):
+               timeout: float = DEFAULT_TIMEOUT, allow_insecure_lan: bool = False):
     if timeout <= 0:
       raise ValueError("node client timeout must be positive")
-    _check_tls(endpoint.host, tls_context, "client")
+    _check_tls(endpoint.host, tls_context, "client", allow_insecure_lan)
     self.spec, self.endpoint, self.tls_context, self.timeout = spec, endpoint, tls_context, timeout
+    self.allow_insecure_lan = allow_insecure_lan
     self.node_id, self.device, self.hardware = endpoint.node_id, "unknown", {}
     self._open_lock = Lock()
     self._opened: dict[SessionRef, tuple[OpenSession, dict[str, Any], bool | None]] = {}
 
   def _rpc(self, metadata: dict[str, Any], data: bytes = b"", timeout: float | None = None) -> tuple[dict[str, Any], bytes]:
-    return _rpc(self.endpoint, self.tls_context, self.timeout if timeout is None else timeout, metadata, data)
+    return _rpc(self.endpoint, self.tls_context, self.timeout if timeout is None else timeout, metadata, data,
+                self.allow_insecure_lan)
 
   def _rpc_retry(self, metadata: dict[str, Any], data: bytes = b"", timeout: float | None = None) -> tuple[dict[str, Any], bytes]:
     try:
@@ -451,6 +469,8 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     value is not None for value in (args.tls_ca, args.tls_cert, args.tls_key)
   ):
     parser.error("--tls-ca, --tls-cert, and --tls-key must be provided together")
+  if args.allow_insecure_lan and args.tls_ca:
+    parser.error("--allow-insecure-lan cannot be combined with TLS")
   try:
     os.environ["DEV"] = args.device
     from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path, check_manifest
@@ -473,7 +493,7 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     local_client_context = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
     node = NodeServer((args.host, args.port), worker, node_id=args.node_id, device=args.device,
                       hardware=worker_hardware(args.device), server_context=local_server_context,
-                      client_context=local_client_context)
+                      client_context=local_client_context, allow_insecure_lan=args.allow_insecure_lan)
     print(f"Pool node {node.node_id} serving {spec.address.range_id} ({spec.start_block}:{spec.end_block}) "
           f"at {node.address[0]}:{node.address[1]} on {args.device}", flush=True)
     try:
@@ -494,13 +514,14 @@ def main() -> int:
   serve.add_argument("--gguf", type=Path, help="verified model artifact; defaults to the tinygrad download cache")
   serve.add_argument("--manifest", type=Path, help="model manifest; defaults to the pinned SmolLM2 profile")
   serve.add_argument("--range-index", type=int, required=True, help="zero-based manifest range hosted by this node")
-  serve.add_argument("--host", default=DEFAULT_HOST, help="listen address (loopback by default; external links require mTLS)")
+  serve.add_argument("--host", default=DEFAULT_HOST, help="listen address (loopback by default)")
   serve.add_argument("--port", type=int, default=DEFAULT_PORT, help="listen port")
   serve.add_argument("--node-id", default=None, help="stable node identity; defaults to a random ID for this process")
   serve.add_argument("--device", default="CPU", help="tinygrad device, such as CPU or CUDA:PTX")
   serve.add_argument("--tls-ca", type=Path, help="CA certificate used to authenticate peers")
   serve.add_argument("--tls-cert", type=Path, help="this node's TLS certificate")
   serve.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
+  serve.add_argument("--allow-insecure-lan", action="store_true", help="allow unencrypted node RPC on a trusted development LAN")
   args = parser.parse_args()
   if args.command == "serve":
     return _serve(args, serve)

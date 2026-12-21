@@ -321,6 +321,8 @@ class TestPoolGatewayHTTP(unittest.TestCase):
       page = response.read().decode()
     self.assertIn("Pool", page)
     self.assertIn("VRAM contribution", page)
+    self.assertIn("data.pool_gpu_capacity_bytes", page)
+    self.assertIn('data.transport === "direct P2P nodes"', page)
     self.assertIn("`${location.origin}/v1`", page)
 
   def test_nonstream_completion_returns_openai_shape(self):

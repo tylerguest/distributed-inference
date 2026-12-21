@@ -730,7 +730,7 @@
           <article class="stat">
             <span class="stat-icon">▰</span>
             <div class="stat-copy">
-              <strong id="vramValue">—</strong><span id="vramLabel">applied Pool VRAM budget</span>
+              <strong id="vramValue">—</strong><span id="vramLabel">total Pool GPU contribution</span>
             </div>
           </article>
           <article class="stat">
@@ -1060,6 +1060,7 @@
       el("memoryValue").textContent = formatBytes(pss);
       const contribution = data.contribution || {};
       const poolGpuVram = data.pool_gpu_vram_bytes;
+      const poolGpuCapacity = data.pool_gpu_capacity_bytes || 0;
       const poolGpuWorkers = data.pool_gpu_worker_count || 0;
       const poolGpuBudget = contribution.budget_bytes || 0;
       const poolGpuEstimate = contribution.estimated_bytes || 0;
@@ -1068,10 +1069,17 @@
       const workerCount = poolGpuWorkers || (gpuBlocks ? 1 : 0);
       const workerText = `${workerCount} GPU worker${workerCount === 1 ? "" : "s"}`;
       const poolGpuUse = poolGpuObserved ? formatPoolVram(poolGpuVram) : formatPoolVram(poolGpuEstimate);
-      el("vramValue").textContent = formatPoolVram(poolGpuBudget);
-      el("vramLabel").textContent = gpuBlocks ?
-        `${workerText} · ${poolGpuUse} ${poolGpuObserved ? "observed" : "estimated"} use` :
-        poolGpuBudget ? "Budget set · route currently CPU-only" : "No GPU contribution in this Pool";
+      if (data.transport === "direct P2P nodes") {
+        el("vramValue").textContent = formatPoolVram(poolGpuCapacity);
+        el("vramLabel").textContent = poolGpuCapacity ?
+          `${workerText} · ${poolGpuObserved ? `${formatPoolVram(poolGpuVram)} in use` : "usage unavailable"}` :
+          poolGpuWorkers ? `${workerText} · capacity unavailable` : "No GPU workers in this Pool";
+      } else {
+        el("vramValue").textContent = formatPoolVram(poolGpuBudget);
+        el("vramLabel").textContent = gpuBlocks ?
+          `${workerText} · ${poolGpuUse} ${poolGpuObserved ? "observed" : "estimated"} use` :
+          poolGpuBudget ? "Budget set · route currently CPU-only" : "No GPU contribution in this Pool";
+      }
       el("requestState").textContent = data.active_requests ? "Active" : "Idle";
       el("modelId").textContent = data.model;
       el("endpointModel").textContent = data.model;

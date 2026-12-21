@@ -157,6 +157,33 @@ The gateway writes the two-node route, then prints local and LAN dashboard URLs 
 This development command serves the dashboard and inference API on the LAN without encryption, so use it only on a trusted network. Tailscale and
 certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or route repair.
 
+### Manage Node B from the gateway computer
+
+You can run Node B as a user service, so it starts detached from the terminal and comes back if the process exits. On Node B, enable SSH once:
+
+```bash
+sudo apt install openssh-server
+sudo systemctl enable --now ssh
+```
+
+On the gateway computer, create a key if one does not already exist, then install the node service remotely:
+
+```bash
+ssh-keygen -t ed25519 # only if ~/.ssh/id_ed25519 does not already exist
+ssh-copy-id <node-b-user>@<node-b-lan-ip>
+./scripts/node_b.sh install <node-b-user>@<node-b-lan-ip> 1 --gpu --gpu-contribution-mib 1024
+```
+
+After that, use one command from the gateway computer to pull the latest `main` and restart Node B:
+
+```bash
+./scripts/node_b.sh update <node-b-user>@<node-b-lan-ip>
+```
+
+Use `./scripts/node_b.sh status <target>` or `./scripts/node_b.sh logs <target>` to inspect the remote service. If the checkout is not
+`~/repos/distributed-inference`, set `POOL_NODE_B_REPO` to its path before running the command. To start the service after a reboot before a user logs
+in, run the `loginctl enable-linger` command printed by the installer once on Node B.
+
 ## OpenAI-compatible Pool gateway
 
 Start the local two-worker API with:

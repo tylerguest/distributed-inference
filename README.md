@@ -93,6 +93,9 @@ stop a worker during a request, and rerun on a replacement worker.
 Use `--shards N` to split the 30 transformer blocks into N contiguous worker ranges, up to one worker per block. For example,
 `python3 -u -m pool.demo_loopback --shards 30 --max-new-tokens 2 --prompt 'Hello'` starts 30 separate worker processes on this host and compares their
 greedy tokens with the two-range Stage 4 route. This checks process, protocol, and route fan-out; the workers still share one machine and loopback network.
+Use `--gpu-workers N` to place the first N ranges on tinygrad's `CUDA:PTX` backend while the remaining ranges stay on CPU. For example,
+`python3 -u -m pool.demo_loopback --shards 2 --gpu-workers 1 --max-new-tokens 2 --prompt 'Hello'` checks a one-GPU, one-CPU route against Stage 4.
+GPU status includes the detected card model and VRAM capacity; CPU status includes the host processor and logical thread count.
 
 ## OpenAI-compatible Pool gateway
 
@@ -102,9 +105,18 @@ Start the local two-worker API with:
 python3 -u -m pool.gateway --host 127.0.0.1 --port 8001
 ```
 
-Open the user dashboard at `http://127.0.0.1:8001/`. It shows the configured worker ranges, live process status and memory, recent stage timings, and a chat
-panel that streams through the same API. `GET /api/status` supplies the local runtime details. The dashboard labels this accurately as a single-host proof;
-there is no catalog or public peer discovery behind it yet. Pass `--shards 30` to launch one worker process per SmolLM2 block instead of the default two.
+Open the user dashboard at `http://127.0.0.1:8001/`. It shows the configured worker ranges, each worker's detected hardware, live process status and memory,
+recent stage timings, a VRAM contribution slider, and a chat panel that streams through the same API. `GET /api/status` supplies the local runtime details.
+The dashboard labels this accurately as a single-host proof; there is no catalog or public peer discovery behind it yet. Pass `--shards 30` to launch one
+worker process per SmolLM2 block instead of the default two. Add `--gpu-workers 1` to run the first range on CUDA while the other 29 use CPU.
+The summary shows summed worker PSS and the applied Pool VRAM budget; its secondary label reports observed GPU use or estimated route use.
+Live budget headroom still accounts for GPU memory used by the desktop and other applications.
+To place the complete model on one GPU worker and use no CPU worker stages, start with `--shards 1 --gpu-workers 1 --gpu-device CUDA:PTX`.
+The dashboard budget control moves a contiguous prefix of blocks to one GPU worker and leaves the rest on CPU. A zero budget selects CPU-only;
+`--gpu-budget-mib N` sets the initial budget. The estimate includes half-precision weights, the configured KV cache, and runtime headroom, and keeps
+512 MiB of currently free VRAM reserved for the OS and other applications. If the running route already exceeds current free headroom, its present
+setting stays selectable so it can be kept or reduced. This is a conservative placement estimate, not a CUDA-enforced allocation quota.
+The [harness examples](examples/harnesses/README.md) include a verified Pi chat-only setup and an OpenCode configuration scaffold pending tool-call support.
 
 It serves `GET /v1/models`, non-streaming `POST /v1/chat/completions`, and streamed SSE chat completions. The model's GGUF chat template and tokenizer
 format messages before they enter the worker route. This first slice accepts text messages, greedy `temperature: 0`, and one active completion; unsupported
@@ -115,6 +127,19 @@ Clients may send an `Idempotency-Key` of 1–128 visible ASCII characters. Reusi
 response for up to ten minutes after its most recent use, subject to 128 entries and 8 MiB of cached response data. Reusing it with a different body
 returns HTTP 409. If a request is still running, disconnected, failed, or its response exceeded the cache budget, a retry returns HTTP 409 instead of
 starting another generation. This cache is local, in-memory, and not a stream resume mechanism; a gateway restart forgets it.
+
+## Regression tests
+
+Run the deterministic unit and local HTTP tests from the repository root with:
+
+```bash
+.venv/bin/python -m unittest discover -s test -v
+.venv/bin/ruff check .
+```
+
+The tests use tinygrad at the commit recorded in `tinygrad.lock`. They exercise fake workers, CPU tensors, and loopback sockets without downloading a model or
+requiring a GPU. Real-weight logits comparisons and accelerator checks remain explicit manual proofs because they depend on the pinned model artifact and
+available hardware.
 
 ## Code style
 

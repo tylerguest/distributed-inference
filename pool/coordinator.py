@@ -25,16 +25,16 @@ class StageEvent:
   output_shape: tuple[int, ...]
   elapsed_ms: float
 
-def _tensor(payload: Payload) -> Tensor:
+def _tensor(payload: Payload, device: str = "CPU") -> Tensor:
   dtype = {"int32": dtypes.int32, "float32": dtypes.float32}[payload.dtype]
-  return Tensor(payload.data, dtype=dtype, device="CPU").reshape(payload.shape)
+  return Tensor(payload.data, dtype=dtype, device=device).reshape(payload.shape)
 
-def _cpu_worker(model: ModelRange, spec: StageSpec) -> StageWorker:
+def _stage_worker(model: ModelRange, spec: StageSpec) -> StageWorker:
   def open_runner(opened: OpenSession) -> Callable[[Step], Payload]:
     session = model.new_session(opened.max_context)
 
     def run(step: Step) -> Payload:
-      output = session(_tensor(step.payload), step.position).cast(dtypes.float32)
+      output = session(_tensor(step.payload, model.device), step.position).cast(dtypes.float32)
       return Payload("float32", output.shape, output.data().tobytes())
 
     return run
@@ -93,16 +93,23 @@ class InProcessCoordinator:
         if token == stop_token_id:
           return
 
-def cpu_specs(manifest: dict, manifest_digest: str, shard_count: int | None = None) -> tuple[StageSpec, ...]:
-  """Build contiguous CPU ranges from the verified model profile."""
+def cpu_specs(manifest: dict, manifest_digest: str, shard_count: int | None = None,
+              boundaries: tuple[int, ...] | None = None) -> tuple[StageSpec, ...]:
+  """Build contiguous stage ranges from the verified model profile."""
   if byteorder != "little":
     raise RuntimeError("the local CPU tensor adapter requires little-endian encoding")
   arch, proof = manifest["architecture"], manifest["proof"]
   stages = proof["ranges"]
   block_count = arch["block_count"]
-  if shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= block_count):
+  if boundaries is not None and shard_count is not None:
+    raise ValueError("pass either a shard count or explicit stage boundaries")
+  if boundaries is not None:
+    if len(boundaries) < 2 or any(type(boundary) is not int for boundary in boundaries):
+      raise ValueError("explicit stage boundaries must contain at least two integer block positions")
+    ranges = [(start, end, f"range-{index:02d}") for index, (start, end) in enumerate(zip(boundaries, boundaries[1:]))]
+  elif shard_count is not None and (type(shard_count) is not int or not 1 <= shard_count <= block_count):
     raise ValueError(f"shard count must be between 1 and {block_count}")
-  if shard_count is None or shard_count == len(stages):
+  elif shard_count is None or shard_count == len(stages):
     ranges = [(stage["start_block"], stage["end_block_exclusive"], stage["id"]) for stage in stages]
   else:
     boundaries = tuple(index * block_count // shard_count for index in range(shard_count + 1))
@@ -128,5 +135,5 @@ def load_cpu_route(gguf: Path, manifest: dict, manifest_digest: str) -> InProces
   specs = cpu_specs(manifest, manifest_digest)
   boundaries = (specs[0].start_block, *(spec.end_block for spec in specs))
   model_ranges = load_ranges(gguf, boundaries, specs[0].max_context)
-  workers = tuple(_cpu_worker(model_range, spec) for model_range, spec in zip(model_ranges, specs))
+  workers = tuple(_stage_worker(model_range, spec) for model_range, spec in zip(model_ranges, specs))
   return InProcessCoordinator(workers)

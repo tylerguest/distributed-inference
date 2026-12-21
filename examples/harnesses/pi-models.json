@@ -1,0 +1,33 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "pool": {
+      "baseUrl": "http://127.0.0.1:8001/v1",
+      "api": "openai-completions",
+      "apiKey": "pool-local",
+      "models": [
+        {
+          "id": "smollm2-135m-instruct-q8_0",
+          "name": "SmolLM2 135M Instruct",
+          "reasoning": false,
+          "input": ["text"],
+          "contextWindow": 1024,
+          "maxTokens": 32,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "samplingParams": {
+            "temperature": 0,
+            "top_p": 1
+          },
+          "compat": {
+            "supportsDeveloperRole": false
+          }
+        }
+      ]
+    }
+  }
+}

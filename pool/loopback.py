@@ -1,9 +1,10 @@
-"""Spawned CPU stage workers with a bounded loopback-only transport."""
+"""Spawned device stage workers with a bounded loopback-only transport."""
 
 import json
 import multiprocessing
 import socket
 import struct
+import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from threading import Lock
@@ -64,6 +65,56 @@ def process_memory_usage(pid: int) -> dict[str, int | None]:
     pass
   return values
 
+def nvidia_memory_usage() -> tuple[dict[int, int], list[dict[str, str | int]]]:
+  try:
+    gpu_result = subprocess.run(
+      ["nvidia-smi", "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free",
+       "--format=csv,noheader,nounits"],
+      capture_output=True, text=True, check=True, timeout=5)
+    app_result = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                                capture_output=True, text=True, check=True, timeout=5)
+  except (FileNotFoundError, subprocess.SubprocessError):
+    return {}, []
+  devices = []
+  for line in gpu_result.stdout.splitlines():
+    fields = [field.strip() for field in line.split(",")]
+    if len(fields) == 6 and all(field.isdigit() for field in (fields[0], fields[3], fields[4], fields[5])):
+      devices.append({"index": int(fields[0]), "device_id": fields[1], "name": fields[2],
+                      "total_bytes": int(fields[3]) * 1024 ** 2, "used_bytes": int(fields[4]) * 1024 ** 2,
+                      "free_bytes": int(fields[5]) * 1024 ** 2})
+  processes = {}
+  for line in app_result.stdout.splitlines():
+    fields = [field.strip() for field in line.split(",")]
+    if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+      processes[int(fields[0])] = int(fields[1]) * 1024 ** 2
+  return processes, devices
+
+def worker_hardware(device: str) -> dict[str, str | int | None]:
+  kind = device.split(":", 1)[0].upper()
+  if kind == "CPU":
+    name = "Host CPU"
+    try:
+      with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
+        name = next((line.split(":", 1)[1].strip() for line in cpuinfo if line.startswith("model name")), name)
+    except (FileNotFoundError, PermissionError, StopIteration):
+      pass
+    threads = multiprocessing.cpu_count()
+    return {"kind": kind, "name": name, "capacity": f"{threads} logical threads",
+            "label": f"CPU · {name} · {threads} threads"}
+  if kind == "CUDA":
+    try:
+      result = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, check=True, timeout=5)
+      index, device_id, name, memory_mb = (part.strip() for part in result.stdout.splitlines()[0].split(",", 3))
+      memory_bytes = int(memory_mb) * 1024 * 1024
+      memory_gb = memory_bytes / (1024 ** 3)
+      return {"kind": "GPU", "name": name, "index": int(index), "device_id": device_id,
+              "capacity_bytes": memory_bytes,
+              "label": f"GPU · {device} · {name} · {memory_gb:.1f} GB VRAM"}
+    except (FileNotFoundError, IndexError, ValueError, subprocess.SubprocessError):
+      return {"kind": "GPU", "name": "CUDA device", "label": f"GPU · {device} · CUDA device"}
+  return {"kind": kind, "name": device, "label": f"{kind} · {device}"}
+
 def _send(sock: socket.socket, metadata: dict[str, Any], data: bytes = b"") -> None:
   header = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
   body = struct.pack("!I", len(header)) + header + data
@@ -107,14 +158,15 @@ def _reply(sock: socket.socket, action: Any) -> None:
   except OSError:
     pass
 
-def _worker_main(gguf: str, encoded_spec: dict[str, Any], startup: Any) -> None:
+def _worker_main(gguf: str, encoded_spec: dict[str, Any], device: str, startup: Any) -> None:
   import os
 
   server: socket.socket | None = None
   try:
-    os.environ["DEV"] = "CPU"
-    from pool.coordinator import _cpu_worker
+    os.environ["DEV"] = device
+    from pool.coordinator import _stage_worker
     from pool.model_ranges import load_range
+    from tinygrad import Device
 
     spec = _spec(encoded_spec)
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -122,9 +174,11 @@ def _worker_main(gguf: str, encoded_spec: dict[str, Any], startup: Any) -> None:
     server.bind(("127.0.0.1", 0))
     server.listen(MAX_PENDING_CONNECTIONS)
     server.settimeout(0.25)
-    worker = _cpu_worker(load_range(Path(gguf), spec.start_block, spec.end_block, spec.max_context), spec)
+    model = load_range(Path(gguf), spec.start_block, spec.end_block, spec.max_context, Device.DEFAULT)
+    worker = _stage_worker(model, spec)
     health = worker.health()
-    startup.send({"ok": True, "port": server.getsockname()[1], "worker_instance": health.worker_instance})
+    startup.send({"ok": True, "port": server.getsockname()[1], "worker_instance": health.worker_instance,
+                  "hardware": worker_hardware(device)})
     while True:
       try:
         conn, _ = server.accept()
@@ -177,8 +231,10 @@ def _worker_main(gguf: str, encoded_spec: dict[str, Any], startup: Any) -> None:
 class LoopbackWorkerClient:
   """Synchronous RPC client for one spawned local stage worker."""
 
-  def __init__(self, spec: StageSpec, process: multiprocessing.Process, port: int, timeout: float):
-    self.spec, self._process, self._port, self.timeout = spec, process, port, timeout
+  def __init__(self, spec: StageSpec, process: multiprocessing.Process, port: int, device: str,
+               hardware: dict[str, str | int | None], timeout: float):
+    self.spec, self._process, self._port = spec, process, port
+    self.device, self.hardware, self.timeout = device, hardware, timeout
     self.pid = process.pid
     self._lock = Lock()
 
@@ -234,13 +290,13 @@ class LoopbackWorkerClient:
     else:
       self._process.join(timeout=0)
 
-def start_worker(gguf: str | Path, spec: StageSpec, timeout: float = 60.0) -> LoopbackWorkerClient:
-  """Start a single CPU range worker and wait for model loading to finish."""
+def start_worker(gguf: str | Path, spec: StageSpec, device: str = "CPU", timeout: float = 60.0) -> LoopbackWorkerClient:
+  """Start one range worker on CPU or a tinygrad accelerator and wait for model loading."""
   if timeout <= 0:
     raise ValueError("timeout must be positive")
   context = multiprocessing.get_context("spawn")
   parent, child = context.Pipe(duplex=False)
-  process = context.Process(target=_worker_main, args=(str(gguf), asdict(spec), child), daemon=True)
+  process = context.Process(target=_worker_main, args=(str(gguf), asdict(spec), device, child), daemon=True)
   try:
     process.start()
     child.close()
@@ -270,4 +326,9 @@ def start_worker(gguf: str | Path, spec: StageSpec, timeout: float = 60.0) -> Lo
     process.terminate()
     process.join(timeout=timeout)
     raise RuntimeError("loopback worker returned an invalid TCP port")
-  return LoopbackWorkerClient(spec, process, port, timeout)
+  hardware = status.get("hardware")
+  if not isinstance(hardware, dict):
+    process.terminate()
+    process.join(timeout=timeout)
+    raise RuntimeError("loopback worker did not identify its hardware")
+  return LoopbackWorkerClient(spec, process, port, device, hardware, timeout)

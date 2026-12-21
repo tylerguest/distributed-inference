@@ -1,0 +1,34 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "pool/smollm2",
+  "providers": {
+    "pool": {
+      "name": "Pool local",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8001/v1",
+        "apiKey": "pool-local",
+        "encoding": "none"
+      },
+      "models": {
+        "smollm2": {
+          "name": "SmolLM2 135M Instruct",
+          "modelID": "smollm2-135m-instruct-q8_0",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 1024,
+            "output": 32
+          },
+          "body": {
+            "temperature": 0,
+            "top_p": 1
+          }
+        }
+      }
+    }
+  }
+}

@@ -142,7 +142,7 @@
     h1 { margin: 6px 0 6px; font-size: clamp(23px, 3vw, 30px); font-weight: 760; letter-spacing: -.05em; line-height: 1.08; }
     .intro p { max-width: 610px; margin: 0; color: var(--muted); font-size: 11px; line-height: 1.55; }
     .intro-actions { display: flex; align-items: center; gap: 8px; }
-    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin-bottom: 17px; }
+    .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 11px; margin-bottom: 17px; }
     .stat {
       display: flex;
       align-items: center;
@@ -218,6 +218,16 @@
     .model-copy { min-width: 0; flex: 1; }
     .model-copy h3 { margin: 1px 0 3px; font-size: 13px; letter-spacing: -.025em; }
     .model-copy p { margin: 0; color: var(--muted); font-size: 9px; }
+    .budget-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .budget-row label { color: #52645e; font-size: 9px; font-weight: 720; }
+    .budget-row strong { color: var(--teal-dark); font-size: 12px; }
+    .budget-range { display: block; width: 100%; margin: 13px 0 5px; accent-color: var(--teal); }
+    .budget-range:disabled { cursor: not-allowed; opacity: .55; }
+    .budget-scale { display: flex; justify-content: space-between; gap: 12px; color: var(--faint); font-size: 8px; }
+    .budget-plan { padding: 9px 10px; margin-top: 12px; border-radius: 8px; color: #47675d; background: #f2f8f4; font-size: 9px; line-height: 1.5; }
+    .budget-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+    .budget-actions small { color: var(--muted); font-size: 8px; }
+    .budget-note { margin: 10px 0 0; color: var(--faint); font-size: 8px; line-height: 1.5; }
     .model-state {
       flex: none;
       display: inline-flex;
@@ -322,6 +332,15 @@
     .stage-title strong { overflow: hidden; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
     .stage-title small { color: var(--muted); font-size: 8px; white-space: nowrap; }
     .stage-sub { overflow: hidden; margin-top: 3px; color: var(--muted); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
+    .stage-hardware {
+      display: block;
+      overflow: hidden;
+      margin-top: 3px;
+      color: #337c69;
+      font-size: 8px;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .stage-meta { display: flex; align-items: center; gap: 10px; color: #71817b; font-size: 8px; text-align: right; white-space: nowrap; }
     .stage-meta b { color: #425751; font-weight: 690; }
     .stage-activity { color: var(--teal-dark); }
@@ -540,6 +559,7 @@
       .column.right { grid-row: 1; }
       .chat-panel { min-height: 410px; }
       .chat-log { max-height: 360px; }
+      .stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     }
     @media (max-width: 560px) {
       .intro { align-items: flex-start; flex-direction: column; }
@@ -609,10 +629,18 @@
             <span class="stat-icon">◈</span><div class="stat-copy"><strong id="workerCount">—</strong><span>worker processes online</span></div>
           </article>
           <article class="stat">
-            <span class="stat-icon">▤</span><div class="stat-copy"><strong id="coverageValue">—</strong><span>transformer blocks covered</span></div>
+            <span class="stat-icon">▤</span>
+            <div class="stat-copy"><strong id="coverageValue">—</strong><span>transformer blocks covered</span></div>
           </article>
           <article class="stat">
-            <span class="stat-icon">▥</span><div class="stat-copy"><strong id="memoryValue">—</strong><span>aggregate worker PSS</span></div>
+            <span class="stat-icon">▥</span>
+            <div class="stat-copy"><strong id="memoryValue">—</strong><span>pool worker host RAM · summed PSS</span></div>
+          </article>
+          <article class="stat">
+            <span class="stat-icon">▰</span>
+            <div class="stat-copy">
+              <strong id="vramValue">—</strong><span id="vramLabel">applied Pool VRAM budget</span>
+            </div>
           </article>
           <article class="stat">
             <span class="stat-icon">◷</span><div class="stat-copy"><strong id="requestState">—</strong><span>gateway activity</span></div>
@@ -637,6 +665,28 @@
                   <div><span class="detail-label">Transformer blocks</span><strong class="detail-value" id="modelBlocks">—</strong></div>
                   <div><span class="detail-label">Context limit</span><strong class="detail-value" id="modelContext">—</strong></div>
                 </div>
+              </div>
+            </section>
+            <section class="panel" aria-labelledby="contributionHeading">
+              <div class="panel-head">
+                <div><h2 id="contributionHeading">VRAM contribution</h2>
+                  <p>Set the maximum VRAM this Pool can use on your GPU.</p>
+                </div>
+                <span class="badge" id="contributionBadge">Checking</span>
+              </div>
+              <div class="panel-body">
+                <div class="budget-row">
+                  <label for="vramBudget">Pool VRAM budget</label>
+                  <strong id="budgetValue">—</strong>
+                </div>
+                <input class="budget-range" id="vramBudget" type="range" min="0" max="0" step="1" value="0" disabled>
+                <div class="budget-scale"><span>0 MiB · CPU only</span><span id="budgetMaxLabel">No GPU</span></div>
+                <div class="budget-plan" id="budgetPlan">Checking model fit…</div>
+                <div class="budget-actions">
+                  <button class="button primary" id="applyBudget" type="button" disabled>Apply budget</button>
+                  <small id="budgetStatus">Waiting for gateway</small>
+                </div>
+                <p class="budget-note">Leaves 512 MiB of available VRAM for the OS and other apps. Changes apply only when the route is idle.</p>
               </div>
             </section>
             <section class="panel" id="route" aria-labelledby="routeHeading">
@@ -722,7 +772,8 @@
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script>
-    const state = { status: null, conversation: [], busy: false };
+    const state = { status: null, conversation: [], busy: false, budgetDraft: null, configuringBudget: false };
+    const MIB = 1024 ** 2;
     const el = (id) => document.getElementById(id);
     const log = el("chatLog");
     const routeList = el("routeList");
@@ -746,6 +797,80 @@
         unit += 1;
       }
       return `${number.toFixed(unit > 0 && number < 10 ? 1 : 0)} ${units[unit]}`;
+    }
+
+    function formatBudget(mib) {
+      return mib === 0 ? "0 MiB" : formatBytes(mib * MIB);
+    }
+
+    function formatPoolVram(bytes) {
+      const gigabytes = bytes / (1024 ** 3);
+      return `${gigabytes < 1 ? gigabytes.toFixed(2) : gigabytes.toFixed(1)} GB`;
+    }
+
+    function updateBudgetPreview() {
+      const contribution = state.status?.contribution;
+      if (!contribution) return;
+      const budget = Number(el("vramBudget").value);
+      const base = contribution.base_bytes || 0;
+      const perBlock = contribution.per_block_bytes || 1;
+      const blocks = budget > 0 && budget * MIB >= base ?
+        Math.min(contribution.block_count, Math.floor((budget * MIB - base) / perBlock)) : 0;
+      el("budgetValue").textContent = formatBudget(budget);
+      if (!contribution.enabled) {
+        el("budgetPlan").textContent = "No supported NVIDIA GPU is available to this local gateway.";
+      } else if (!blocks) {
+        el("budgetPlan").textContent = `Estimated route: all ${contribution.block_count} blocks stay on CPU.`;
+      } else if (blocks === contribution.block_count) {
+        el("budgetPlan").textContent = `Estimated route: all ${blocks} blocks run on GPU in one worker.`;
+      } else {
+        el("budgetPlan").textContent = `Estimated route: ${blocks} blocks on GPU and ` +
+          `${contribution.block_count - blocks} blocks on CPU.`;
+      }
+    }
+
+    function renderContribution(data) {
+      const contribution = data.contribution || {};
+      const slider = el("vramBudget");
+      const maximum = Math.floor((contribution.max_budget_bytes || 0) / MIB);
+      const selected = Math.ceil((contribution.budget_bytes || 0) / MIB);
+      slider.max = String(maximum);
+      if (state.budgetDraft === null) slider.value = String(Math.min(selected, maximum));
+      slider.disabled = !contribution.enabled || maximum === 0 || state.configuringBudget || data.active_requests > 0;
+      el("budgetMaxLabel").textContent = maximum ? `${formatBudget(maximum)} selectable` : "No safe VRAM budget";
+      const busy = data.active_requests > 0 || state.configuringBudget;
+      el("applyBudget").disabled = slider.disabled || busy || Number(slider.value) === selected;
+      el("contributionBadge").textContent = state.configuringBudget ? "Applying" : busy ? "Wait for idle" : "Local only";
+      el("contributionBadge").className = `badge ${busy ? "busy" : ""}`;
+      el("budgetStatus").textContent = state.configuringBudget ? "Rebuilding worker route…" :
+        data.active_requests ? "Finish the active request first" : contribution.current_exceeds_available ?
+          "Current route is loaded; available headroom is lower" : "Current route stays active until applied";
+      updateBudgetPreview();
+    }
+
+    async function applyBudget() {
+      if (!state.status || state.configuringBudget) return;
+      state.configuringBudget = true;
+      renderContribution(state.status);
+      try {
+        const response = await fetch("/api/contribution", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ budget_mib: Number(el("vramBudget").value) })
+        });
+        const status = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(status.error?.message || `Budget update failed with HTTP ${response.status}`);
+        state.budgetDraft = null;
+        state.configuringBudget = false;
+        renderStatus(status);
+        showToast("VRAM contribution applied");
+      } catch (error) {
+        state.configuringBudget = false;
+        renderContribution(state.status);
+        el("budgetStatus").textContent = error.message;
+        el("contributionBadge").textContent = "Not applied";
+        el("contributionBadge").className = "badge offline";
+      }
     }
 
     function rangeText(worker) {
@@ -782,11 +907,22 @@
           `Receives ${worker.input_kind}; sends hidden state` : index === workers.length - 1 ?
             `Receives hidden state; returns ${worker.output_kind}` : "Receives hidden state; sends hidden state";
         sub.textContent = description;
-        main.append(title, sub);
+        const hardware = document.createElement("small");
+        hardware.className = "stage-hardware";
+        hardware.textContent = worker.hardware?.label || worker.device || "CPU";
+        hardware.title = hardware.textContent;
+        main.append(title, sub, hardware);
         const meta = document.createElement("div");
         meta.className = "stage-meta";
         const memory = document.createElement("span");
-        memory.innerHTML = `PSS <b>${formatBytes(worker.memory?.pss_bytes)}</b>`;
+        const pss = document.createElement("span");
+        pss.innerHTML = `PSS <b>${formatBytes(worker.memory?.pss_bytes)}</b>`;
+        memory.append(pss);
+        if (worker.device?.startsWith("CUDA")) {
+          const vram = document.createElement("span");
+          vram.innerHTML = `VRAM <b>${formatBytes(worker.memory?.gpu_vram_bytes)}</b>`;
+          memory.append(vram);
+        }
         const activity = document.createElement("span");
         activity.className = "stage-activity";
         const event = worker.last_event;
@@ -811,6 +947,20 @@
       el("workerCount").textContent = `${online} / ${data.worker_count}`;
       el("coverageValue").textContent = `${complete ? lastBlock : 0} / ${data.block_count}`;
       el("memoryValue").textContent = formatBytes(pss);
+      const contribution = data.contribution || {};
+      const poolGpuVram = data.pool_gpu_vram_bytes;
+      const poolGpuWorkers = data.pool_gpu_worker_count || 0;
+      const poolGpuBudget = contribution.budget_bytes || 0;
+      const poolGpuEstimate = contribution.estimated_bytes || 0;
+      const gpuBlocks = contribution.gpu_blocks || 0;
+      const poolGpuObserved = poolGpuVram !== null && poolGpuVram !== undefined;
+      const workerCount = poolGpuWorkers || (gpuBlocks ? 1 : 0);
+      const workerText = `${workerCount} GPU worker${workerCount === 1 ? "" : "s"}`;
+      const poolGpuUse = poolGpuObserved ? formatPoolVram(poolGpuVram) : formatPoolVram(poolGpuEstimate);
+      el("vramValue").textContent = formatPoolVram(poolGpuBudget);
+      el("vramLabel").textContent = gpuBlocks ?
+        `${workerText} · ${poolGpuUse} ${poolGpuObserved ? "observed" : "estimated"} use` :
+        poolGpuBudget ? "Budget set · route currently CPU-only" : "No GPU contribution in this Pool";
       el("requestState").textContent = data.active_requests ? "Active" : "Idle";
       el("modelId").textContent = data.model;
       el("endpointModel").textContent = data.model;
@@ -831,6 +981,7 @@
       el("sidebarDot").classList.toggle("offline", !onlineState);
       el("sidebarState").textContent = onlineState ? "Local route ready" : "Route degraded";
       renderStages(data.workers);
+      renderContribution(data);
       el("lastUpdated").textContent = `Updated ${new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"})}`;
     }
 
@@ -848,6 +999,11 @@
         el("workerCount").textContent = "—";
         el("coverageValue").textContent = "—";
         el("memoryValue").textContent = "—";
+        el("vramValue").textContent = "—";
+        el("vramLabel").textContent = "Gateway unavailable";
+        el("vramBudget").disabled = true;
+        el("applyBudget").disabled = true;
+        el("budgetStatus").textContent = "Gateway unavailable";
         el("requestState").textContent = "Unavailable";
         el("routeBadge").textContent = "Not connected";
         el("routeBadge").className = "badge offline";
@@ -976,6 +1132,13 @@
       log.append(empty);
     });
     el("refreshButton").addEventListener("click", refreshStatus);
+    el("vramBudget").addEventListener("input", () => {
+      state.budgetDraft = Number(el("vramBudget").value);
+      updateBudgetPreview();
+      el("applyBudget").disabled = state.configuringBudget || Number(el("vramBudget").value) ===
+        Math.ceil((state.status?.contribution?.budget_bytes || 0) / MIB);
+    });
+    el("applyBudget").addEventListener("click", applyBudget);
     el("copyEndpoint").addEventListener("click", async () => {
       await navigator.clipboard.writeText(`${location.origin}/v1`);
       showToast("API endpoint copied");

@@ -2,7 +2,7 @@
 
 import argparse
 from collections import OrderedDict
-from contextlib import ExitStack
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +18,8 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from pool.compare_ranges import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE, add_tinygrad_path
+from pool.loopback import nvidia_memory_usage
+from pool.resource_budget import GPU_SAFETY_RESERVE_BYTES, MIB, available_gpu_budget, gpu_plan
 from pool.stage_protocol import StageError
 from scripts.check_model_manifest import check_manifest
 
@@ -48,16 +50,19 @@ class PoolGateway:
   max_idempotency_bytes = 8 * 1024 * 1024
 
   def __init__(self, model_id: str, tokenizer: Any, template: Any, route: Any, *, max_active_requests: int = 1,
-               max_request_bytes: int = 1_048_576, default_max_tokens: int = 32):
+               max_request_bytes: int = 1_048_576, default_max_tokens: int = 32, manifest: dict | None = None,
+               gpu_budget_bytes: int = 0, route_builder: Callable[[int], Any] | None = None):
     if max_active_requests < 1 or max_request_bytes < 1 or default_max_tokens < 1:
       raise ValueError("gateway limits must be positive")
     self.model_id, self.tokenizer, self.template, self.route = model_id, tokenizer, template, route
+    self.manifest, self.gpu_budget_bytes, self.route_builder = manifest, gpu_budget_bytes, route_builder
     self.max_request_bytes, self.default_max_tokens = max_request_bytes, default_max_tokens
     self.admission = BoundedSemaphore(max_active_requests)
     self._idempotency: OrderedDict[str, IdempotencyRecord] = OrderedDict()
     self._idempotency_lock = Lock()
     self._idempotency_bytes = 0
     self._status_lock = Lock()
+    self._route_lock = Lock()
     self._active_requests = 0
     self._last_stage_events: dict[str, dict[str, Any]] = {}
 
@@ -134,34 +139,128 @@ class PoolGateway:
       self._last_stage_events[event.range_id] = {"operation": event.operation, "step": event.step, "position": event.position,
         "next_position": event.next_position, "output_shape": event.output_shape, "elapsed_ms": round(event.elapsed_ms, 2)}
 
-  def request_started(self) -> None:
-    with self._status_lock:
-      self._active_requests += 1
+  def admit_request(self) -> bool:
+    if not self._route_lock.acquire(blocking=False):
+      return False
+    try:
+      if not self.admission.acquire(blocking=False):
+        return False
+      with self._status_lock:
+        self._active_requests += 1
+      return True
+    finally:
+      self._route_lock.release()
 
   def request_finished(self) -> None:
     with self._status_lock:
       self._active_requests -= 1
+    self.admission.release()
+
+  @staticmethod
+  def _shutdown_route(route: Any) -> None:
+    for worker in route.workers:
+      shutdown = getattr(worker, "shutdown", None)
+      if callable(shutdown):
+        shutdown()
+
+  def apply_vram_budget(self, budget_mib: int) -> dict[str, Any]:
+    if type(budget_mib) is not int or budget_mib < 0:
+      raise GatewayError("budget_mib must be a nonnegative integer", param="budget_mib")
+    if self.route_builder is None or self.manifest is None:
+      raise GatewayError("live VRAM contribution changes are unavailable", status=503, code="configuration_unavailable")
+    if not self._route_lock.acquire(blocking=False):
+      raise GatewayError("the worker route is already being reconfigured", status=409, code="route_busy")
+    try:
+      with self._status_lock:
+        if self._active_requests:
+          raise GatewayError("finish the active request before changing VRAM contribution", status=409, code="route_busy")
+      current_gpu_vram = 0
+      gpu_processes, gpus = nvidia_memory_usage()
+      for worker in self.route.workers:
+        process = getattr(worker, "_process", None)
+        if process is not None:
+          current_gpu_vram += gpu_processes.get(process.pid, 0)
+      current_budget_ceiling = ((self.gpu_budget_bytes + MIB - 1) // MIB) * MIB
+      maximum = max(available_gpu_budget(gpus, current_gpu_vram), current_budget_ceiling)
+      budget_bytes = budget_mib * MIB
+      if budget_bytes > maximum:
+        raise GatewayError(f"budget exceeds the current safe limit of {maximum // MIB} MiB", param="budget_mib")
+      old_route, old_budget = self.route, self.gpu_budget_bytes
+      self._shutdown_route(old_route)
+      try:
+        new_route = self.route_builder(budget_bytes)
+      except Exception as error:
+        try:
+          self.route = self.route_builder(old_budget)
+        except Exception as restore_error:
+          self.route = old_route
+          raise GatewayError(f"new route failed and the previous route could not be restored: {restore_error}",
+                             status=503, code="route_reconfigure_failed") from error
+        raise GatewayError(f"new route failed; previous contribution was restored: {error}",
+                           status=503, code="route_reconfigure_failed") from error
+      self.route, self.gpu_budget_bytes = new_route, budget_bytes
+    finally:
+      self._route_lock.release()
+    return self.status()
 
   def status(self) -> dict[str, Any]:
-    with self._status_lock:
-      active_requests, last_events = self._active_requests, self._last_stage_events.copy()
-    workers = []
-    for worker in self.route.workers:
-      spec = worker.spec
-      process = getattr(worker, "_process", None)
-      try:
-        loaded = process.is_alive() if process is not None else worker.health().loaded
-      except (ConnectionError, OSError, StageError, TimeoutError):
-        loaded = False
-      memory = worker.memory_usage() if callable(getattr(worker, "memory_usage", None)) else None
-      workers.append({"id": spec.address.range_id, "start_block": spec.start_block, "end_block": spec.end_block,
-        "input_kind": spec.input_kind, "output_kind": spec.output_kind, "status": "busy" if loaded and active_requests else
-        "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
-    block_count = max((worker["end_block"] for worker in workers), default=0)
-    route_status = "degraded" if any(worker["status"] == "offline" for worker in workers) else "busy" if active_requests else "ready"
-    return {"status": route_status,
-      "model": self.model_id, "backend": "CPU", "transport": "loopback TCP", "block_count": block_count,
-      "max_context": self.route.max_context, "active_requests": active_requests, "worker_count": len(workers), "workers": workers}
+    with self._route_lock:
+      with self._status_lock:
+        active_requests, last_events = self._active_requests, self._last_stage_events.copy()
+      route = self.route
+      gpu_processes, gpus = nvidia_memory_usage()
+      workers = []
+      devices = set()
+      worker_gpu_vram = 0
+      pool_gpu_vram_samples: list[int | None] = []
+      pool_gpu_capacities: dict[str, int] = {}
+      for worker in route.workers:
+        spec = worker.spec
+        device = getattr(worker, "device", "CPU")
+        devices.add(device)
+        process = getattr(worker, "_process", None)
+        try:
+          loaded = process.is_alive() if process is not None else worker.health().loaded
+        except (ConnectionError, OSError, StageError, TimeoutError):
+          loaded = False
+        memory = worker.memory_usage() if callable(getattr(worker, "memory_usage", None)) else None
+        if memory is not None and process is not None and device.split(":", 1)[0].upper() == "CUDA":
+          memory["gpu_vram_bytes"] = gpu_processes.get(process.pid)
+          if loaded:
+            gpu_vram = memory["gpu_vram_bytes"]
+            pool_gpu_vram_samples.append(gpu_vram)
+            worker_gpu_vram += gpu_vram or 0
+            hardware = getattr(worker, "hardware", {})
+            capacity = hardware.get("capacity_bytes")
+            if type(capacity) is int:
+              identity = hardware.get("device_id") or f"{device}:{hardware.get('name')}:{capacity}"
+              pool_gpu_capacities[identity] = capacity
+        workers.append({"id": spec.address.range_id, "start_block": spec.start_block, "end_block": spec.end_block,
+          "input_kind": spec.input_kind, "output_kind": spec.output_kind, "device": device,
+          "hardware": getattr(worker, "hardware", {"label": device}),
+          "status": "busy" if loaded and active_requests else
+          "ready" if loaded else "offline", "memory": memory, "last_event": last_events.get(spec.address.range_id)})
+      block_count = max((worker["end_block"] for worker in workers), default=0)
+      route_status = "degraded" if any(worker["status"] == "offline" for worker in workers) else "busy" if active_requests else "ready"
+      backend = " + ".join(sorted(devices)) if len(devices) > 1 else next(iter(devices), "CPU")
+      if len(devices) > 1:
+        backend = f"Mixed · {backend}"
+      available_budget = available_gpu_budget(gpus, worker_gpu_vram)
+      current_budget_ceiling = ((self.gpu_budget_bytes + MIB - 1) // MIB) * MIB
+      maximum = max(available_budget, current_budget_ceiling)
+      plan = gpu_plan(self.manifest, self.gpu_budget_bytes) if self.manifest is not None else None
+      contribution = {"enabled": self.route_builder is not None and bool(gpus), "budget_bytes": self.gpu_budget_bytes,
+        "max_budget_bytes": maximum, "available_budget_bytes": available_budget,
+        "current_exceeds_available": self.gpu_budget_bytes > available_budget, "reserve_bytes": GPU_SAFETY_RESERVE_BYTES}
+      if plan is not None:
+        contribution.update({"gpu_blocks": plan.gpu_blocks, "block_count": plan.block_count,
+          "estimated_bytes": plan.estimated_bytes, "base_bytes": plan.base_bytes, "per_block_bytes": plan.per_block_bytes})
+      return {"status": route_status,
+        "model": self.model_id, "backend": backend, "transport": "loopback TCP", "block_count": block_count,
+        "max_context": route.max_context, "active_requests": active_requests, "worker_count": len(workers),
+        "workers": workers, "gpus": gpus, "pool_gpu_worker_count": len(pool_gpu_vram_samples),
+        "pool_gpu_vram_bytes": None if any(value is None for value in pool_gpu_vram_samples) else sum(pool_gpu_vram_samples),
+        "pool_gpu_capacity_bytes": sum(pool_gpu_capacities.values()), "contribution": contribution}
 
   def claim_idempotency(self, key: str | None, fingerprint: str) -> Any:
     if key is None:
@@ -439,7 +538,20 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
     return response
 
   def do_POST(self) -> None:
-    if self.path != "/v1/chat/completions":
+    path = self.path.partition("?")[0]
+    if path == "/api/contribution":
+      if self.client_address[0] not in ("127.0.0.1", "::1"):
+        self._send_error(GatewayError("VRAM contribution settings are local-only", status=403, code="local_only"))
+        return
+      try:
+        body = self._read_body()
+        if not isinstance(body, dict):
+          raise GatewayError("request body must be a JSON object")
+        self._send_json(self.server.service.apply_vram_budget(body.get("budget_mib")))
+      except GatewayError as error:
+        self._send_error(error)
+      return
+    if path != "/v1/chat/completions":
       self._send_error(GatewayError("endpoint not found", status=404, code="not_found"))
       return
     idempotency_key = None
@@ -459,14 +571,13 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
         else:
           self._send_json(cached["response"])
         return
-      if not self.server.service.admission.acquire(blocking=False):
+      if not self.server.service.admit_request():
         if idempotency_claimed:
           self.server.service.unclaim_idempotency(idempotency_key)
           idempotency_claimed = False
         self._send_error(GatewayError("the local Pool route is busy", status=429, code="server_busy"))
         return
       admitted = True
-      self.server.service.request_started()
       if prepared.stream:
         finished, events = self._stream(prepared, request_id, created)
         if finished:
@@ -494,7 +605,6 @@ class PoolRequestHandler(BaseHTTPRequestHandler):
         self.server.service.abort_idempotency(idempotency_key)
       if admitted:
         self.server.service.request_finished()
-        self.server.service.admission.release()
 
 class PoolHTTPServer(ThreadingHTTPServer):
   daemon_threads = True
@@ -510,7 +620,10 @@ def main() -> int:
   parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
   parser.add_argument("--host", default="127.0.0.1")
   parser.add_argument("--port", type=int, default=8001)
-  parser.add_argument("--shards", type=int, default=2, help="number of contiguous CPU worker ranges (up to one per block)")
+  parser.add_argument("--shards", type=int, default=2, help="number of contiguous worker ranges (up to one per block)")
+  parser.add_argument("--gpu-workers", type=int, default=0, help="put this many leading worker ranges on the GPU")
+  parser.add_argument("--gpu-device", default="CUDA:PTX", help="tinygrad GPU device setting (default: CUDA:PTX)")
+  parser.add_argument("--gpu-budget-mib", type=int, help="cap Pool's estimated VRAM use and assign blocks to fit")
   parser.add_argument("--max-active-requests", type=int, default=1)
   parser.add_argument("--max-request-bytes", type=int, default=1_048_576)
   parser.add_argument("--default-max-tokens", type=int, default=32)
@@ -526,25 +639,68 @@ def main() -> int:
     from tinygrad.llm.tokenizer import SimpleTokenizer
 
     tokenizer = SimpleTokenizer.from_gguf_kv(gguf_parse(args.gguf)[0])
-    route_specs = cpu_specs(manifest, digest, args.shards)
-    if any(spec.max_context != manifest["proof"]["max_context"] for spec in route_specs):
-      raise ValueError("worker route context differs from the manifest")
-    with ExitStack() as stack:
+    def make_route(budget_bytes: int) -> InProcessCoordinator:
+      plan = gpu_plan(manifest, budget_bytes)
+      if plan.gpu_blocks == 0:
+        specs, devices = cpu_specs(manifest, digest, 1), ("CPU",)
+      elif plan.gpu_blocks == plan.block_count:
+        specs, devices = cpu_specs(manifest, digest, 1), (args.gpu_device,)
+      else:
+        specs = cpu_specs(manifest, digest, boundaries=(0, plan.gpu_blocks, plan.block_count))
+        devices = (args.gpu_device, "CPU")
+      if any(spec.max_context != manifest["proof"]["max_context"] for spec in specs):
+        raise ValueError("worker route context differs from the manifest")
       workers = []
-      for spec in route_specs:
-        worker = start_worker(args.gguf, spec)
-        stack.callback(worker.shutdown)
-        workers.append(worker)
-      service = PoolGateway(manifest["model_id"], tokenizer, PoolGateway.build_template(tokenizer), InProcessCoordinator(tuple(workers)),
-        max_active_requests=args.max_active_requests, max_request_bytes=args.max_request_bytes,
-        default_max_tokens=args.default_max_tokens)
+      try:
+        for spec, device in zip(specs, devices):
+          workers.append(start_worker(args.gguf, spec, device=device))
+        return InProcessCoordinator(tuple(workers))
+      except BaseException:
+        for worker in workers:
+          worker.shutdown()
+        raise
+
+    _, gpus = nvidia_memory_usage()
+    maximum_budget = available_gpu_budget(gpus, 0)
+    profile = gpu_plan(manifest, 2 ** 63 - 1)
+    if args.gpu_budget_mib is not None:
+      if args.gpu_budget_mib < 0:
+        parser.error("--gpu-budget-mib must be nonnegative")
+      initial_budget = args.gpu_budget_mib * MIB
+      if initial_budget > maximum_budget:
+        parser.error(f"--gpu-budget-mib exceeds the safe startup limit of {maximum_budget // MIB} MiB")
+      route = make_route(initial_budget)
+    else:
+      initial_specs = cpu_specs(manifest, digest, args.shards)
+      if not 0 <= args.gpu_workers <= len(initial_specs):
+        parser.error("--gpu-workers must be between zero and --shards")
+      gpu_blocks = sum(spec.end_block - spec.start_block for spec in initial_specs[:args.gpu_workers])
+      initial_budget = 0 if gpu_blocks == 0 else profile.base_bytes + gpu_blocks * profile.per_block_bytes
+      workers = []
+      try:
+        for index, spec in enumerate(initial_specs):
+          device = args.gpu_device if index < args.gpu_workers else "CPU"
+          workers.append(start_worker(args.gguf, spec, device=device))
+        route = InProcessCoordinator(tuple(workers))
+      except BaseException:
+        for worker in workers:
+          worker.shutdown()
+        raise
+    service = PoolGateway(manifest["model_id"], tokenizer, PoolGateway.build_template(tokenizer), route,
+      max_active_requests=args.max_active_requests, max_request_bytes=args.max_request_bytes,
+      default_max_tokens=args.default_max_tokens, manifest=manifest, gpu_budget_bytes=initial_budget,
+      route_builder=make_route)
+    try:
       with PoolHTTPServer((args.host, args.port), service) as server:
         print(f"Pool API ready at http://{args.host}:{args.port} for {manifest['model_id']} | "
-              f"workers={','.join(spec.address.range_id for spec in route_specs)}", flush=True)
+              f"workers={','.join(worker.spec.address.range_id for worker in route.workers)} | "
+              f"gpu_blocks={gpu_plan(manifest, initial_budget).gpu_blocks} | budget={initial_budget // MIB} MiB", flush=True)
         try:
           server.serve_forever()
         except KeyboardInterrupt:
           pass
+    finally:
+      PoolGateway._shutdown_route(service.route)
     return 0
   except (OSError, RuntimeError, ValueError, KeyError) as error:
     print(f"Pool gateway failed to start: {error}", file=sys.stderr)

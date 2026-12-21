@@ -1,11 +1,11 @@
-"""Selective CPU loading and forward execution for the pinned SmolLM2 GGUF."""
+"""Selective device loading and forward execution for the pinned SmolLM2 GGUF."""
 
 from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
 
-from tinygrad import Device, Tensor, dtypes, nn
+from tinygrad import Tensor, dtypes, nn
 from tinygrad.helpers import getenv
 from tinygrad.llm.gguf import gguf_parse, gguf_shard
 from tinygrad.llm.model import Linear, Transformer, TransformerBlock, TransformerConfig
@@ -15,9 +15,10 @@ WeightEntry = tuple[Tensor, tuple[int, ...], int]
 class ModelRange:
   """One contiguous range with its own weights and one session's KV state."""
 
-  def __init__(self, config: TransformerConfig, entries: dict[str, WeightEntry], start: int, end: int):
+  def __init__(self, config: TransformerConfig, entries: dict[str, WeightEntry], start: int, end: int, device: str = "CPU"):
     self.block_range = (start, end)
     self.config = config
+    self.device = device
     self.blk = [TransformerBlock(config) for _ in range(start, end)]
     if start == 0:
       self.token_embd = nn.Embedding(config.vocab_size, config.dim)
@@ -36,8 +37,8 @@ class ModelRange:
     selected = {name: entries[name] for name in sources.values()}
     self.stored_weight_bytes = sum(entry[0].shape[0] for entry in selected.values())
     decoded = gguf_shard(selected, ("CPU",))
-    if getenv("HALF", 1):
-      decoded = {name: weight.cast(dtypes.half) for name, weight in decoded.items()}
+    decoded = {name: (weight.cast(dtypes.half) if getenv("HALF", 1) else weight).to(device)
+               for name, weight in decoded.items()}
     nn.state.load_state_dict(self, {name: decoded[source] for name, source in sources.items()}, verbose=False, realize=False)
     self.position = 0
     self.batch_size = None
@@ -55,8 +56,8 @@ class ModelRange:
 
   def __call__(self, stage_input: Tensor, start_pos: int) -> Tensor:
     first = self.block_range[0] == 0
-    if stage_input.device != "CPU" or stage_input.ndim != (2 if first else 3):
-      raise ValueError("expected CPU token IDs [B,T] or hidden states [B,T,D] for this range")
+    if stage_input.device != self.device or stage_input.ndim != (2 if first else 3):
+      raise ValueError(f"expected {self.device} token IDs [B,T] or hidden states [B,T,D] for this range")
     if first and stage_input.dtype != dtypes.int32:
       raise ValueError("the embedding range requires int32 token IDs")
     if not first and (stage_input.shape[-1] != self.config.dim or stage_input.dtype != dtypes.float32):
@@ -77,8 +78,6 @@ class ModelRange:
     return x
 
 def _checkpoint(gguf: Path, max_context: int) -> tuple[TransformerConfig, dict[str, WeightEntry]]:
-  if Device.DEFAULT != "CPU":
-    raise ValueError("run the range comparison with DEV=CPU")
   kv, entries = gguf_parse(gguf)
   if kv.get("general.architecture") != "llama" or kv.get("general.basename") != "smollm2":
     raise ValueError("the selective loader supports the pinned SmolLM2 architecture")
@@ -94,19 +93,19 @@ def _checkpoint(gguf: Path, max_context: int) -> tuple[TransformerConfig, dict[s
   )
   return config, entries
 
-def load_range(gguf: Path, start: int, end: int, max_context: int) -> ModelRange:
+def load_range(gguf: Path, start: int, end: int, max_context: int, device: str = "CPU") -> ModelRange:
   config, entries = _checkpoint(gguf, max_context)
   if not 0 <= start < end <= config.num_blocks:
     raise ValueError("invalid block range")
-  return ModelRange(config, entries, start, end)
+  return ModelRange(config, entries, start, end, device)
 
-def load_ranges(gguf: Path, boundaries: tuple[int, ...], max_context: int) -> list[ModelRange]:
+def load_ranges(gguf: Path, boundaries: tuple[int, ...], max_context: int, device: str = "CPU") -> list[ModelRange]:
   config, entries = _checkpoint(gguf, max_context)
   if len(boundaries) < 2 or boundaries[0] != 0 or boundaries[-1] != config.num_blocks:
     raise ValueError("range boundaries must cover the whole model")
   if any(start >= end for start, end in zip(boundaries, boundaries[1:])):
     raise ValueError("range boundaries must be strictly increasing")
-  return [ModelRange(config, entries, start, end) for start, end in zip(boundaries, boundaries[1:])]
+  return [ModelRange(config, entries, start, end, device) for start, end in zip(boundaries, boundaries[1:])]
 
 def load_reference(gguf: Path, max_context: int) -> Callable[[Tensor, int], Tensor]:
   model, _ = Transformer.from_gguf(gguf, max_context=max_context, realize=False)

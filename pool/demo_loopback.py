@@ -134,7 +134,9 @@ def main() -> int:
   parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
   parser.add_argument("--prompt", default="The capital of France is")
   parser.add_argument("--max-new-tokens", type=int, default=5)
-  parser.add_argument("--shards", type=int, default=2, help="number of contiguous CPU worker ranges (up to one per block)")
+  parser.add_argument("--shards", type=int, default=2, help="number of contiguous worker ranges (up to one per block)")
+  parser.add_argument("--gpu-workers", type=int, default=0, help="put this many leading worker ranges on the GPU")
+  parser.add_argument("--gpu-device", default="CUDA:PTX", help="tinygrad GPU device setting (default: CUDA:PTX)")
   parser.add_argument("--verify-failures", action="store_true", help="stop a worker mid-request, then rerun on a replacement")
   parser.add_argument("--full-model-reference", action="store_true", help=argparse.SUPPRESS)
   parser.add_argument("--stage4-reference", action="store_true", help=argparse.SUPPRESS)
@@ -144,6 +146,8 @@ def main() -> int:
   block_count = json.loads(args.manifest.read_text())["architecture"]["block_count"]
   if not 1 <= args.shards <= block_count:
     parser.error(f"--shards must be between 1 and the model's {block_count} blocks")
+  if not 0 <= args.gpu_workers <= args.shards:
+    parser.error("--gpu-workers must be between zero and --shards")
   os.environ["DEV"] = "CPU"
   digest = check_manifest(args.manifest, args.gguf)
   manifest = json.loads(args.manifest.read_text())
@@ -162,7 +166,8 @@ def main() -> int:
 
   tokenizer = SimpleTokenizer.from_gguf_kv(gguf_parse(args.gguf)[0])
   prompt = tuple(tokenizer.encode(args.prompt))
-  print(f"Stage 5 | CPU | prompt: {args.prompt!r}", flush=True)
+  device_summary = f"{args.gpu_workers} GPU + {args.shards - args.gpu_workers} CPU"
+  print(f"Stage 5 | {device_summary} | prompt: {args.prompt!r}", flush=True)
   command = [sys.executable, "-u", "-m", "pool.demo_loopback", str(args.gguf), "--manifest", str(args.manifest),
              "--prompt", args.prompt, "--max-new-tokens", str(args.max_new_tokens), "--stage4-reference"]
   baseline_result = subprocess.run(command, capture_output=True, text=True, check=True)
@@ -176,18 +181,19 @@ def main() -> int:
     workers = []
     specs = cpu_specs(manifest, digest, args.shards)
     print(f"starting {len(specs)} worker processes for {block_count} transformer blocks", flush=True)
-    for spec in specs:
+    for index, spec in enumerate(specs):
+      device = args.gpu_device if index < args.gpu_workers else "CPU"
       kv_budget = spec.kv_bytes_per_token * spec.max_context
       expected_kv_budget = (spec.end_block - spec.start_block) * 2 * manifest["architecture"]["kv_heads"] * \
         manifest["architecture"]["head_dim"] * 2 * spec.max_context
       if kv_budget != expected_kv_budget:
         raise RuntimeError(f"{spec.address.range_id} KV budget disagrees with the model architecture")
       print(f"range {spec.address.range_id}: blocks=[{spec.start_block},{spec.end_block}), "
-            f"full-context KV bytes={kv_budget:,}", flush=True)
-      worker = start_worker(args.gguf, spec)
+            f"device={device} full-context KV bytes={kv_budget:,}", flush=True)
+      worker = start_worker(args.gguf, spec, device=device)
       stack.callback(worker.shutdown)
       workers.append(worker)
-      print(f"worker {spec.address.range_id} PID={worker.pid} ready | {worker.memory_usage()}", flush=True)
+      print(f"worker {spec.address.range_id} PID={worker.pid} ready | {worker.hardware['label']} | {worker.memory_usage()}", flush=True)
     route = InProcessCoordinator(tuple(workers))
 
     def trace(event) -> None:
@@ -269,7 +275,7 @@ def main() -> int:
       survivor_health = workers[0].health()
       if failed_worker._process.is_alive() or survivor_health.active_sessions or survivor_health.reserved_kv_bytes:
         raise RuntimeError("worker failure did not release the surviving range session")
-      replacement = start_worker(args.gguf, failed_worker.spec)
+      replacement = start_worker(args.gguf, failed_worker.spec, device=failed_worker.device)
       stack.callback(replacement.shutdown)
       replacement_workers = (*workers[:-1], replacement)
       resumed = InProcessCoordinator(replacement_workers)

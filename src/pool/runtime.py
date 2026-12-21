@@ -9,7 +9,7 @@ from sys import byteorder
 from time import monotonic_ns
 from uuid import uuid4
 
-from tinygrad import Tensor, dtypes, nn
+from tinygrad import Tensor, TinyJit, UOp, dtypes, nn
 from tinygrad.helpers import getenv
 from tinygrad.llm.gguf import gguf_parse, gguf_shard
 from tinygrad.llm.model import Linear, Transformer, TransformerBlock, TransformerConfig
@@ -51,6 +51,17 @@ class ModelRange:
     nn.state.load_state_dict(self, {name: decoded[source] for name, source in sources.items()}, verbose=False, realize=False)
     self.position = 0
     self.batch_size = None
+    self.prefill_jit = TinyJit(self._forward)
+    self.decode_jit = TinyJit(self._forward)
+
+  def _forward(self, stage_input: Tensor, start_pos: UOp) -> Tensor:
+    first = self.block_range[0] == 0
+    x = self.token_embd(stage_input).float() if first else stage_input
+    for block in self.blk:
+      x, _, _ = block(x, (start_pos,))
+    if self.block_range[1] == self.config.num_blocks:
+      x = self.output(self.output_norm(x[:, -1:]))[:, -1]
+    return x
 
   def new_session(self, max_context: int) -> "ModelRange":
     """Clone the pristine block objects and share their read-only weight modules."""
@@ -61,6 +72,9 @@ class ModelRange:
     session.blk = [copy(block) for block in self.blk]
     for block in session.blk:
       block.config = session.config
+    # TinyJit captures each session's KV buffers, so its wrappers cannot be shared between sessions.
+    session.prefill_jit = TinyJit(session._forward)
+    session.decode_jit = TinyJit(session._forward)
     return session
 
   def __call__(self, stage_input: Tensor, start_pos: int) -> Tensor:
@@ -76,11 +90,9 @@ class ModelRange:
       raise ValueError("the range uses a fixed nonempty batch for its session")
     if start_pos != self.position or not 0 < length <= self.config.max_context - start_pos:
       raise ValueError(f"expected position {self.position} and input within the context limit")
-    x = self.token_embd(stage_input).float() if first else stage_input
-    for block in self.blk:
-      x, _, _ = block(x, (start_pos,))
-    if self.block_range[1] == self.config.num_blocks:
-      x = self.output(self.output_norm(x[:, -1:]))[:, -1]
+    position = UOp.variable("start_pos_0", 0, self.config.max_context - 1).bind(start_pos)
+    runner = self.prefill_jit if length != 1 else self.decode_jit
+    x = runner(stage_input.contiguous(), position).cast(dtypes.float32)
     x.realize()  # Apply this range's cache writes before handing off its output.
     self.position += length
     self.batch_size = batch
@@ -120,10 +132,11 @@ def load_reference(gguf: Path, max_context: int) -> Callable[[Tensor, int], Tens
   model, _ = Transformer.from_gguf(gguf, max_context=max_context, realize=False)
 
   def logits(tokens: Tensor, start_pos: int) -> Tensor:
-    # Use the stock full-model loader and forward order, stopping before temperature and sampling.
+    # Match the stock full-model symbolic position path, stopping before temperature and sampling.
+    position = UOp.variable("start_pos_0", 0, model.max_context - 1).bind(start_pos)
     hidden = model.token_embd(tokens).float()
     for block in model.blk:
-      hidden, _, _ = block(hidden, (start_pos,), tokens=tokens)
+      hidden, _, _ = block(hidden, (position,), tokens=tokens)
     return model.output(model.output_norm(hidden[:, -1:]))[:, -1].realize()
 
   return logits

@@ -121,9 +121,9 @@ Clone Pool on the other computer, then run this one command from its folder:
 git clone https://github.com/tylerguest/distributed-inference.git && cd distributed-inference && ./scripts/start_node.sh 1
 ```
 
-The script creates `.venv`, fetches and checks out Pool's pinned tinygrad revision, downloads SmolLM2 on first run, and starts range 1 as `node-b`. The Pool
-repository is private, so sign in to GitHub first. It prints the LAN IP and opens the node on the LAN. Each computer still needs the full GGUF file; each node
-loads only its assigned range. On a computer with a working NVIDIA driver, add `--gpu` to run that range on `CUDA:PTX`:
+The script creates `.venv`, fetches and checks out Pool's pinned tinygrad revision, downloads SmolLM2 on first run, and starts range 1 as `node-b`. The public
+repository does not require a GitHub login. It prints the LAN IP and opens the node on the LAN. Each computer still needs the full GGUF file; each node loads
+only its assigned range. On a computer with a working NVIDIA driver, add `--gpu` to run that range on `CUDA:PTX`:
 
 ```bash
 ./scripts/start_node.sh 1 --gpu
@@ -157,37 +157,26 @@ The gateway writes the two-node route, then prints local and LAN dashboard URLs 
 This development command serves the dashboard and inference API on the LAN without encryption, so use it only on a trusted network. Tailscale and
 certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or route repair.
 
-### Two-PC maintainer helper
-
-[`scripts/node_b.sh`](scripts/node_b.sh) can manage a node over SSH for development computers we own. It is a maintainer convenience, not the volunteer
-node update design. The planned volunteer flow is for each node to notify its owner of a release and update only when the owner runs `pool update`.
-
 ### Owner-controlled updates
 
-The packaged `pool` command is the owner-run path for volunteer nodes. Pool releases are attached to GitHub Releases; nodes check a small release
-descriptor and download the wheel directly from GitHub. Pool does not need a PyPI package or a Git checkout on a volunteer machine. `pip` may still use a
-configured package index to install missing Python dependencies.
+The node checks the public Pool `main` branch in the background and prints a notice when a newer commit is available. The check does not affect inference,
+and the node never installs or restarts itself. The owner applies the update on that same computer; Pool does not need access to the machine from elsewhere.
 
-After the first release is available, download its wheel and install it once. Then set up tinygrad at the commit included in that Pool release:
+For a node started in a terminal, stop it with Ctrl+C when convenient, then run:
 
 ```bash
-pipx install ./distributed_inference_pool-<version>-py3-none-any.whl
-pool setup
-pool node start --range-index 1 --host 0.0.0.0 --allow-insecure-lan
+.venv/bin/pool update
+.venv/bin/pool node start
 ```
 
-`pool node start` saves the node settings in `~/.config/pool/node.json`; later, `pool node start` reuses them. Device and VRAM budget changes applied
-from the dashboard are saved there too. It downloads SmolLM2 on first use, verifies the pinned size and SHA-256, and then starts the worker. Use the
-matching range index for the model stage assigned to that computer. The LAN flags above are for the current trusted-Wi-Fi proof; a public node should
-wait for the authenticated peer transport.
+The saved node range, hardware choice, VRAM budget, identity, and model cache remain in place. `pool update --check` checks availability without changing
+anything. If the node was installed as the optional user service with `scripts/install_node_service.sh`, running `.venv/bin/pool update` stops and starts
+that local service around the update. Update commands run on the same computer as the node; the dashboard and peers cannot control node software.
 
-The running CLI checks for a stable Pool release on a background thread, so an unavailable release server does not delay node startup. It prints a notice
-when a newer version is available. The owner stops the node, runs `pool update`, and restarts it with `pool node start`. `pool update --check` only checks
-availability, and `pool update` refuses to modify an environment while a node started through this CLI is running. The updater checks the wheel SHA-256
-from the GitHub release descriptor and installs the exact tinygrad commit bundled in that release's `tinygrad.lock`. It never applies an update or
-restarts the node on its own.
-
-The existing `scripts/start_node.sh` remains the source-checkout developer launcher. It does not auto-update and is not the volunteer release path.
+The updater requires a clean `main` checkout, fetches the public repository, fast-forwards to the exact commit it checked, reinstalls this checkout in the
+local virtual environment, then verifies or installs the tinygrad commit pinned by the new manifest. The initial setup remains one `git clone` and one
+`scripts/start_node.sh` command. Existing checkouts can join this flow by running `git pull --ff-only origin main` once on the node computer, then restarting
+through `scripts/start_node.sh`; later updates are initiated from that node computer with `pool update`.
 
 ## OpenAI-compatible Pool gateway
 

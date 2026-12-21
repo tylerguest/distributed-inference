@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from pool import __version__
-from pool.update import available_release, install_release, start_notifier
+from pool.update import available_update, install_update, installed_revision, start_notifier
 
 NODE_FIELDS = ("range_index", "gguf", "manifest", "host", "port", "node_id", "device", "gpu_contribution_bytes", "tls_ca",
                "tls_cert", "tls_key", "allow_insecure_lan")
@@ -66,6 +66,22 @@ def _running_node(path: Path | None = None) -> int | None:
     return pid
   return pid
 
+def _node_service_active() -> bool:
+  try:
+    result = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "pool-node.service"], check=False,
+                            timeout=5)
+  except (FileNotFoundError, subprocess.TimeoutExpired):
+    return False
+  return result.returncode == 0
+
+def _node_service(action: str) -> None:
+  try:
+    result = subprocess.run(["systemctl", "--user", action, "pool-node.service"], check=False, timeout=30)
+  except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+    raise RuntimeError(f"could not {action} the local Pool node service") from error
+  if result.returncode:
+    raise RuntimeError(f"could not {action} the local Pool node service")
+
 def _set_running(path: Path | None = None) -> Path:
   pid_path = path or _pid_path()
   pid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +136,7 @@ def _start(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
       node_args.extend((option, str(value)))
   node_args.extend(("--settings-path", str(_config_path())))
   pid_path = _set_running()
-  start_notifier(__version__)
+  start_notifier()
   try:
     from pool.node import main as node_main
     return node_main(node_args)
@@ -128,32 +144,53 @@ def _start(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     _clear_running(pid_path)
 
 def _update(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-  if not args.check:
+  try:
+    current_revision = installed_revision()
+  except (OSError, subprocess.SubprocessError) as error:
+    print(f"Could not inspect this Pool checkout: {error}", file=sys.stderr)
+    return 1
+  if current_revision is None:
+    print("Pool updates need a clean checkout of the main branch.", file=sys.stderr)
+    return 1
+  try:
+    update = available_update(current_revision)
+  except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError) as error:
+    print(f"Could not check for a Pool update: {error}", file=sys.stderr)
+    return 1
+  if update is None:
+    print("Pool is up to date." if args.check else "No Pool update is available.")
+    return 0
+  revision = update.revision
+  if args.check:
+    print(f"Pool update {revision[:12]} is available. Stop the node, then run `pool update` to install it.")
+    return 0
+  service_active = _node_service_active()
+  if not service_active:
     running_pid = _running_node()
     if running_pid is not None:
       parser.error(f"stop Pool node {running_pid} before running `pool update`")
+  if service_active:
+    try:
+      _node_service("stop")
+    except RuntimeError as error:
+      print(f"Pool update failed: {error}", file=sys.stderr)
+      return 1
+  print(f"Updating Pool to {revision[:12]} from GitHub...", flush=True)
   try:
-    release = available_release(__version__)
-  except (OSError, ValueError, KeyError, TypeError) as error:
-    print(f"Could not check for a Pool update: {error}", file=sys.stderr)
-    return 1
-  if release is None:
-    print("No newer stable Pool release is available." if args.check else "No newer Pool release is published yet.")
-    return 0
-  version = release.version
-  if args.check:
-    print(f"Pool {version} is available. Stop the node, then run `pool update` to install it.")
-    return 0
-  print(f"Installing Pool {version} from GitHub Releases...", flush=True)
-  try:
-    result = install_release(release)
-  except (OSError, ValueError) as error:
+    result = install_update(update)
+  except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
     print(f"Pool update failed: {error}", file=sys.stderr)
-    return 1
+    result = 1
+  if service_active:
+    try:
+      _node_service("start")
+    except RuntimeError as error:
+      print(f"Pool updated, but the local node service did not restart: {error}", file=sys.stderr)
+      return 1
   if result:
-    print(f"Pool update failed with pip exit status {result}.", file=sys.stderr)
+    print(f"Pool update or tinygrad setup failed with exit status {result}.", file=sys.stderr)
     return result
-  print(f"Pool {version} installed. Start your node again with `pool node start`.")
+  print(f"Pool {revision[:12]} updated" + (" and the node restarted." if service_active else ". Start your node again."))
   return 0
 
 def _setup() -> int:
@@ -199,9 +236,9 @@ def main() -> int:
                        help="allow unencrypted trusted LAN links")
   network.add_argument("--require-tls", dest="allow_insecure_lan", action="store_const", const=False,
                        help="disable unencrypted LAN links")
-  update = commands.add_parser("update", help="check for or install a Pool release")
-  update.add_argument("--check", action="store_true", help="only check whether a release is available")
-  commands.add_parser("setup", help="install or verify the tinygrad revision pinned by this Pool release")
+  update = commands.add_parser("update", help="check for or install the latest public Pool main revision")
+  update.add_argument("--check", action="store_true", help="only check whether main has a newer revision")
+  commands.add_parser("setup", help="install or verify the tinygrad revision pinned by this Pool checkout")
   args = parser.parse_args()
   if args.command == "node" and args.node_command == "start":
     return _start(args, start)

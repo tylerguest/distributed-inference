@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from pool.cli import _read_config, _running_node, _save_runtime_settings, _start, _update, _write_config
-from pool.update import Release
+from pool.update import Update
 
 class TestNodeConfiguration(unittest.TestCase):
   def test_configuration_is_saved_with_restricted_permissions_and_reloaded(self):
@@ -65,33 +65,36 @@ class TestNodeConfiguration(unittest.TestCase):
                                          "--settings-path", str(config_path)])
 
   def test_update_cannot_change_the_runtime_while_node_is_running(self):
-    with patch("pool.cli._running_node", return_value=1234), patch("pool.cli.available_release") as available:
+    update = Update("a" * 40)
+    with patch("pool.cli.installed_revision", return_value="b" * 40), patch("pool.cli.available_update", return_value=update), \
+        patch("pool.cli._node_service_active", return_value=False), patch("pool.cli._running_node", return_value=1234), \
+        patch("pool.cli.install_update") as install:
       with self.assertRaises(SystemExit):
         _update(argparse.Namespace(check=False), argparse.ArgumentParser())
-    available.assert_not_called()
+    install.assert_not_called()
 
-  def test_update_requires_owner_command_and_leaves_restarting_to_the_owner(self):
-    release = Release("0.2.0", "https://github.com/tylerguest/distributed-inference/releases/download/v0.2.0/wheel.whl",
-                      "f" * 64, 1, 1)
-    with patch("pool.cli._running_node", return_value=None), patch("pool.cli.available_release", return_value=release), \
-        patch("pool.cli.install_release", return_value=0) as install:
+  def test_owner_update_restarts_only_the_local_node_service(self):
+    update = Update("a" * 40)
+    with patch("pool.cli.installed_revision", return_value="b" * 40), patch("pool.cli.available_update", return_value=update), \
+        patch("pool.cli._node_service_active", return_value=True), patch("pool.cli._node_service") as service, \
+        patch("pool.cli.install_update", return_value=0) as install:
       self.assertEqual(_update(argparse.Namespace(check=False), argparse.ArgumentParser()), 0)
-    install.assert_called_once_with(release)
+    install.assert_called_once_with(update)
+    self.assertEqual([call.args[0] for call in service.call_args_list], ["stop", "start"])
 
   def test_update_check_does_not_install_anything(self):
-    release = Release("0.2.0", "https://github.com/tylerguest/distributed-inference/releases/download/v0.2.0/wheel.whl",
-                      "f" * 64, 1, 1)
-    with patch("pool.cli._running_node", return_value=1234), patch("pool.cli.available_release", return_value=release), \
-        patch("pool.cli.install_release") as install:
+    update = Update("a" * 40)
+    with patch("pool.cli.installed_revision", return_value="b" * 40), patch("pool.cli.available_update", return_value=update), \
+        patch("pool.cli.install_update") as install:
       self.assertEqual(_update(argparse.Namespace(check=True), argparse.ArgumentParser()), 0)
     install.assert_not_called()
 
-  def test_update_check_does_not_claim_to_be_current_without_a_release(self):
+  def test_update_check_reports_current_main_revision(self):
     output = StringIO()
-    with patch("pool.cli._running_node", return_value=None), patch("pool.cli.available_release", return_value=None), \
+    with patch("pool.cli.installed_revision", return_value="a" * 40), patch("pool.cli.available_update", return_value=None), \
         redirect_stdout(output):
       self.assertEqual(_update(argparse.Namespace(check=True), argparse.ArgumentParser()), 0)
-    self.assertEqual(output.getvalue().strip(), "No newer stable Pool release is available.")
+    self.assertEqual(output.getvalue().strip(), "Pool is up to date.")
 
 if __name__ == "__main__":
   unittest.main()

@@ -33,7 +33,7 @@ class TestModelDownload(unittest.TestCase):
       self.assertFalse(model_path.exists())
       self.assertFalse(model_path.with_suffix(".gguf.part").exists())
 
-  def test_installed_tinygrad_must_match_the_release_lock(self):
+  def test_installed_tinygrad_must_match_the_pinned_lock(self):
     commit = "a" * 40
 
     class Runtime:

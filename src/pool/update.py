@@ -1,111 +1,101 @@
-"""Check and install owner-approved Pool releases from GitHub Releases."""
+"""Check for owner-approved updates from the public Pool Git repository."""
 
 from dataclasses import dataclass
-import hashlib
-from io import BytesIO
-import json
+from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from threading import Thread
 from time import sleep
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
-from zipfile import BadZipFile, ZipFile
 
-from packaging.version import InvalidVersion, Version
-
-PACKAGE_NAME = "distributed_inference_pool"
-RELEASE_URL = "https://github.com/tylerguest/distributed-inference/releases/latest/download/pool-release.json"
-RELEASE_DOWNLOAD_URL = "https://github.com/tylerguest/distributed-inference/releases/download"
+REPOSITORY = "https://github.com/tylerguest/distributed-inference.git"
+BRANCH = "main"
 CHECK_TIMEOUT = 3.0
 CHECK_INTERVAL = 6 * 60 * 60
 
 @dataclass(frozen=True)
-class Release:
-  version: str
-  artifact_url: str
-  sha256: str
-  worker_protocol_min: int
-  worker_protocol_max: int
+class Update:
+  revision: str
 
-def latest_release(url: str = RELEASE_URL) -> Release | None:
-  request = Request(url, headers={"User-Agent": "Pool-update-check/1"})
-  try:
-    with urlopen(request, timeout=CHECK_TIMEOUT) as response:
-      metadata = json.load(response)
-  except HTTPError as error:
-    if error.code == 404:
-      return None
-    raise
-  if not isinstance(metadata, dict):
-    raise ValueError("Pool release metadata must be a JSON object")
-  try:
-    version = Version(metadata["version"])
-  except (InvalidVersion, KeyError, TypeError) as error:
-    raise ValueError("Pool release metadata has an invalid version") from error
-  if version.is_prerelease or version.is_devrelease:
+def _project_root() -> Path:
+  return Path(__file__).resolve().parents[2]
+
+def _valid_revision(revision: object) -> bool:
+  return isinstance(revision, str) and len(revision) == 40 and all(char in "0123456789abcdef" for char in revision)
+
+def _git(root: Path, *arguments: str, run=subprocess.run, timeout: float = CHECK_TIMEOUT) -> subprocess.CompletedProcess:
+  return run(["git", "-C", str(root), *arguments], capture_output=True, text=True, check=False, timeout=timeout)
+
+def latest_revision(run=subprocess.run) -> str:
+  result = run(["git", "ls-remote", REPOSITORY, f"refs/heads/{BRANCH}"], capture_output=True, text=True, check=False,
+               timeout=CHECK_TIMEOUT)
+  if result.returncode:
+    raise RuntimeError(result.stderr.strip() or "could not check the Pool repository")
+  values = result.stdout.split()
+  if len(values) != 2 or values[1] != f"refs/heads/{BRANCH}" or not _valid_revision(values[0]):
+    raise ValueError("Pool repository returned an invalid main revision")
+  return values[0]
+
+def installed_revision(root: Path | None = None, run=subprocess.run) -> str | None:
+  project = root or _project_root()
+  if not (project / ".git").exists():
     return None
-  version_text = str(version)
-  digest = metadata.get("sha256")
-  protocol_min = metadata.get("worker_protocol_min")
-  protocol_max = metadata.get("worker_protocol_max")
-  if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-    raise ValueError("Pool release metadata has an invalid SHA-256 digest")
-  if (type(protocol_min) is not int or type(protocol_max) is not int or protocol_min < 1 or
-      protocol_max < protocol_min):
-    raise ValueError("Pool release metadata has an invalid worker protocol range")
-  wheel_name = f"{PACKAGE_NAME}-{version_text}-py3-none-any.whl"
-  artifact_url = f"{RELEASE_DOWNLOAD_URL}/v{version_text}/{wheel_name}"
-  return Release(version_text, artifact_url, digest, protocol_min, protocol_max)
-
-def available_release(current_version: str, fetch_latest=latest_release) -> Release | None:
-  latest = fetch_latest()
-  if latest is None or Version(latest.version) <= Version(current_version):
+  branch = _git(project, "branch", "--show-current", run=run)
+  if branch.returncode or branch.stdout.strip() != BRANCH:
     return None
-  return latest
+  status = _git(project, "status", "--porcelain", run=run)
+  if status.returncode or status.stdout.strip():
+    return None
+  revision = _git(project, "rev-parse", "HEAD", run=run)
+  value = revision.stdout.strip()
+  return value if revision.returncode == 0 and _valid_revision(value) else None
 
-def install_release(release: Release, run=subprocess.run) -> int:
-  request = Request(release.artifact_url, headers={"User-Agent": "Pool-owner-update/1"})
-  with urlopen(request, timeout=30.0) as response:
-    artifact = response.read()
-  actual_hash = hashlib.sha256(artifact).hexdigest()
-  if actual_hash != release.sha256:
-    raise ValueError("downloaded Pool wheel failed its GitHub release SHA-256 check")
+def available_update(current_revision: str, fetch_latest=latest_revision) -> Update | None:
+  revision = fetch_latest()
+  if not _valid_revision(revision):
+    raise ValueError("Pool repository returned an invalid revision")
+  return None if revision == current_revision else Update(revision)
+
+def install_update(update: Update, root: Path | None = None, run=subprocess.run) -> int:
+  project = root or _project_root()
+  if installed_revision(project, run) is None:
+    raise ValueError("Pool update needs a clean checkout of the main branch")
+  fetched = _git(project, "fetch", "--quiet", "origin", BRANCH, run=run, timeout=60.0)
+  if fetched.returncode:
+    raise RuntimeError(fetched.stderr.strip() or "could not fetch Pool main")
+  fetched_revision = _git(project, "rev-parse", "FETCH_HEAD", run=run)
+  if fetched_revision.returncode or fetched_revision.stdout.strip() != update.revision:
+    raise RuntimeError("Pool main changed during the update check; run `pool update` again")
+  merged = _git(project, "merge", "--ff-only", update.revision, run=run, timeout=60.0)
+  if merged.returncode:
+    raise RuntimeError(merged.stderr.strip() or "could not fast-forward Pool main")
+  installed = run([sys.executable, "-m", "pip", "install", "--upgrade", "--editable", str(project)], check=False)
+  if installed.returncode:
+    return installed.returncode
+  setup = run([sys.executable, "-m", "pool.cli", "setup"], check=False)
+  return setup.returncode
+
+def update_notice(current_revision: str, fetch_latest=latest_revision) -> str | None:
+  update = available_update(current_revision, fetch_latest)
+  if update is None:
+    return None
+  return f"Pool update {update.revision[:12]} is available. Stop this node, run `pool update`, then restart it."
+
+def start_notifier() -> None:
   try:
-    with ZipFile(BytesIO(artifact)) as wheel:
-      lock_name = next(name for name in wheel.namelist() if name.endswith(".data/data/share/pool/tinygrad.lock"))
-      values = dict(line.split("=", 1) for line in wheel.read(lock_name).decode().splitlines()
-                    if line and not line.startswith("#"))
-  except (BadZipFile, StopIteration, UnicodeDecodeError, ValueError) as error:
-    raise ValueError("Pool release does not contain a valid pinned tinygrad runtime") from error
-  repository, commit = values.get("repository", ""), values.get("commit", "")
-  if not repository.startswith("https://") or len(commit) != 40 or not all(char in "0123456789abcdef" for char in commit):
-    raise ValueError("Pool release does not contain a valid pinned tinygrad runtime")
-  runtime = f"tinygrad @ git+{repository}@{commit}"
-  with TemporaryDirectory(prefix="pool-update-") as temporary:
-    wheel_name = release.artifact_url.rsplit("/", 1)[-1]
-    wheel_path = f"{temporary}/{wheel_name}"
-    with open(wheel_path, "wb") as wheel:
-      wheel.write(artifact)
-    result = run([sys.executable, "-m", "pip", "install", "--upgrade", wheel_path, runtime], check=False)
-  return result.returncode
+    current_revision = installed_revision()
+  except (OSError, subprocess.SubprocessError):
+    return
+  if current_revision is None:
+    return
 
-def update_notice(current_version: str, fetch_latest=latest_release) -> str | None:
-  release = available_release(current_version, fetch_latest)
-  if release is None:
-    return None
-  return f"Pool {release.version} is available. Stop this node, run `pool update`, then restart it."
-
-def start_notifier(current_version: str) -> None:
   def notify() -> None:
     while True:
       try:
-        message = update_notice(current_version)
+        message = update_notice(current_revision)
         if message is not None:
           print(message, file=sys.stderr, flush=True)
           return
-      except (OSError, ValueError, KeyError, TypeError):
+      except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError):
         pass
       sleep(CHECK_INTERVAL)
 

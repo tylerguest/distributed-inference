@@ -103,6 +103,13 @@ if [[ "$("$venv/bin/python" -c 'import sys; print(int(sys.version_info >= (3, 11
   exit 1
 fi
 
+if [[ ! -x "$venv/bin/pool" ]] || ! "$venv/bin/python" -c \
+  'from pathlib import Path; import pool, sys; sys.exit(Path(pool.__file__).resolve() != Path(sys.argv[1]).resolve())' \
+  "$root/src/pool/__init__.py"; then
+  echo "Installing the local Pool CLI..."
+  "$venv/bin/python" -m pip install --editable "$root"
+fi
+
 model="$HOME/.cache/tinygrad/downloads/9bcac924d50f72942037584b89923d33"
 if [[ ! -f "$model" ]]; then
   echo "Downloading and checking SmolLM2 (first run only)..."
@@ -134,4 +141,4 @@ else
 fi
 
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
-exec "$venv/bin/python" -u -m pool.node serve --range-index "$range_index" "${node_args[@]}" "${node_options[@]}"
+exec "$venv/bin/pool" node start --range-index "$range_index" "${node_args[@]}" "${node_options[@]}"

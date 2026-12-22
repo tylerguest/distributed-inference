@@ -8,7 +8,7 @@ Pool is a peer-to-peer inference project inspired by Petals. Volunteer workers h
 - `scripts/` contains developer commands and local stage demos.
 - `web/` contains the optional standalone dashboard served by the gateway.
 - `test/` contains deterministic regression tests; `manifests/` pins the model contract.
-- `examples/` contains client configuration examples; `roadmap/` is planning material excluded from Git.
+- `examples/` contains client configuration examples; `roadmap/` contains the canonical architecture and staged implementation plan.
 
 Run module commands from the repository root with `PYTHONPATH=src`; this keeps the source package out of the top-level project directory.
 
@@ -122,12 +122,30 @@ git clone https://github.com/tylerguest/distributed-inference.git && cd distribu
 ```
 
 The script creates `.venv`, fetches and checks out Pool's pinned tinygrad revision, downloads SmolLM2 on first run, and starts range 1 as `node-b`. The public
-repository does not require a GitHub login. It prints the LAN IP and opens the node on the LAN. Each computer still needs the full GGUF file; each node loads
-only its assigned range. On a computer with a working NVIDIA driver, add `--gpu` to run that range on `CUDA:PTX`:
+repository does not require a GitHub login. It prints the LAN IP and opens the node on the LAN. Each node stores the full GGUF file and loads only its assigned
+range. On a computer with a working NVIDIA driver, add `--gpu` to run that range on `CUDA:PTX`:
 
 ```bash
 ./scripts/start_node.sh 1 --gpu
 ```
+
+To provide the missing model from another Pool peer on the LAN, start a seed service on a computer that already has the verified model:
+
+```bash
+./.venv/bin/pool seed serve --host 0.0.0.0 --allow-insecure-lan
+```
+
+Then start the new node with that peer's address. The launcher skips its Hugging Face download and the node fetches, checks, and atomically installs the
+pieces before loading its range:
+
+```bash
+./scripts/start_node.sh 1 --gpu --seed-from 192.168.4.10:8766
+```
+
+`--seed-from` accepts a comma-separated list of seed addresses. The downloader uses up to four concurrent piece streams, rotates requests among listed
+peers, and retries another peer if a source is unavailable or serves a bad piece. All peers must have the same manifest. Run
+`pool seed fetch --seed 192.168.4.10:8766,192.168.4.11:8766 --allow-insecure-lan` to fetch and verify the model without starting a worker. This is a model
+setup path; it does not make inference tokens faster. Insecure mode is for a trusted LAN only.
 
 The shortcut checks for `nvidia-smi` first. For another tinygrad backend, pass its name with `--device`, such as `--device CUDA:PTX`.
 The dashboard now lets you select CPU or an available NVIDIA GPU for each supported node and set that node's contribution limit. A hardware change
@@ -155,7 +173,7 @@ Then start the gateway in another terminal, using the LAN IP printed by Node B:
 
 The gateway writes the two-node route, then prints local and LAN dashboard URLs on port 8002. Open the LAN URL from either computer on the Wi-Fi network.
 This development command serves the dashboard and inference API on the LAN without encryption, so use it only on a trusted network. Tailscale and
-certificate setup are not needed. The current proof still has no automatic peer discovery, NAT traversal, model-piece seeding, or route repair.
+certificate setup are not needed. The current proof has manually supplied seed addresses; catalog discovery, NAT traversal, and route repair are later stages.
 
 ### Benchmark a live two-node route
 

@@ -11,7 +11,7 @@ from pool import __version__
 from pool.update import available_update, install_update, installed_revision, start_notifier
 
 NODE_FIELDS = ("range_index", "gguf", "manifest", "host", "port", "node_id", "device", "gpu_contribution_bytes", "tls_ca",
-               "tls_cert", "tls_key", "allow_insecure_lan")
+               "tls_cert", "tls_key", "allow_insecure_lan", "seed_from")
 
 def _config_path() -> Path:
   base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -211,7 +211,50 @@ def _setup() -> int:
   print("Pinned tinygrad runtime is ready.")
   return 0
 
+def _seed(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+  from pool.model import DEFAULT_MANIFEST, DEFAULT_MODEL_CACHE
+  from pool.node import client_context, server_context
+  from pool.seed import PieceSeedServer, fetch_model_from_seed
+
+  if any(value is not None for value in (args.tls_ca, args.tls_cert, args.tls_key)) and not all(
+    value is not None for value in (args.tls_ca, args.tls_cert, args.tls_key)
+  ):
+    parser.error("--tls-ca, --tls-cert, and --tls-key must be provided together")
+  if args.allow_insecure_lan and args.tls_ca:
+    parser.error("--allow-insecure-lan cannot be combined with TLS")
+  manifest_path = args.manifest or DEFAULT_MANIFEST
+  gguf = args.gguf or DEFAULT_MODEL_CACHE
+  if args.seed_command == "serve":
+    tls = server_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
+    try:
+      server = PieceSeedServer((args.host, args.port), manifest_path, gguf, tls, args.allow_insecure_lan,
+                               args.max_upload_mibps, args.max_connections)
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+      parser.error(str(error))
+    print(f"Pool model seed serving {gguf} at {server.address[0]}:{server.address[1]} "
+          f"(upload limit {args.max_upload_mibps} MiB/s)", flush=True)
+    try:
+      server.serve_forever()
+    except KeyboardInterrupt:
+      pass
+    finally:
+      server.close()
+    return 0
+
+  tls = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
+  try:
+    digest = fetch_model_from_seed(manifest_path, gguf, args.seed, tls, args.allow_insecure_lan,
+                                   max_model_bytes=args.max_model_mib * 1024 ** 2,
+                                   progress=lambda done, total: print(f"verified piece {done}/{total}", flush=True)
+                                   if done == total or done % 16 == 0 else None)
+  except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+    parser.error(str(error))
+  print(f"Verified {gguf} against manifest {digest[:12]}")
+  return 0
+
 def main() -> int:
+  from pool.seed import DEFAULT_MAX_MODEL_BYTES, DEFAULT_SEED_HOST, DEFAULT_SEED_PORT, DEFAULT_UPLOAD_MIBPS
+
   parser = argparse.ArgumentParser(prog="pool", description=__doc__)
   parser.add_argument("--version", action="version", version=f"Pool {__version__}")
   commands = parser.add_subparsers(dest="command", required=True)
@@ -228,6 +271,7 @@ def main() -> int:
   device.add_argument("--gpu", action="store_true", help="use tinygrad CUDA:PTX")
   device.add_argument("--device", help="tinygrad device, such as CPU or CUDA:PTX")
   start.add_argument("--gpu-contribution-mib", type=int, help="maximum VRAM contribution budget")
+  start.add_argument("--seed-from", help="comma-separated seed peer addresses; fetch a missing pinned model")
   start.add_argument("--tls-ca", type=Path, help="CA certificate for peer authentication")
   start.add_argument("--tls-cert", type=Path, help="node certificate")
   start.add_argument("--tls-key", type=Path, help="node private key")
@@ -239,6 +283,27 @@ def main() -> int:
   update = commands.add_parser("update", help="check for or install the latest public Pool main revision")
   update.add_argument("--check", action="store_true", help="only check whether main has a newer revision")
   commands.add_parser("setup", help="install or verify the tinygrad revision pinned by this Pool checkout")
+  seed = commands.add_parser("seed", help="serve or fetch verified model pieces from another peer")
+  seed_commands = seed.add_subparsers(dest="seed_command", required=True)
+  seed_serve = seed_commands.add_parser("serve", help="serve verified pieces from a pinned local model")
+  seed_serve.add_argument("--gguf", type=Path, help="verified GGUF to seed")
+  seed_serve.add_argument("--manifest", type=Path, help="model manifest")
+  seed_serve.add_argument("--host", default=DEFAULT_SEED_HOST, help="listen address; use 0.0.0.0 for LAN access")
+  seed_serve.add_argument("--port", type=int, default=DEFAULT_SEED_PORT)
+  seed_serve.add_argument("--max-upload-mibps", type=int, default=DEFAULT_UPLOAD_MIBPS,
+                          help="aggregate upload limit; 0 means unlimited")
+  seed_serve.add_argument("--max-connections", type=int, default=4)
+  seed_fetch = seed_commands.add_parser("fetch", help="fetch and verify a pinned model from seed peers")
+  seed_fetch.add_argument("--seed", required=True, help="comma-separated seed addresses as host:port")
+  seed_fetch.add_argument("--gguf", type=Path, help="output GGUF path")
+  seed_fetch.add_argument("--manifest", type=Path, help="model manifest")
+  seed_fetch.add_argument("--max-model-mib", type=int, default=DEFAULT_MAX_MODEL_BYTES // 1024 ** 2,
+                          help="maximum accepted model size on disk")
+  for seed_parser in (seed_serve, seed_fetch):
+    seed_parser.add_argument("--tls-ca", type=Path, help="CA certificate for seed peer authentication")
+    seed_parser.add_argument("--tls-cert", type=Path, help="client/server certificate")
+    seed_parser.add_argument("--tls-key", type=Path, help="private key matching --tls-cert")
+    seed_parser.add_argument("--allow-insecure-lan", action="store_true", help="allow unencrypted trusted LAN transfers")
   args = parser.parse_args()
   if args.command == "node" and args.node_command == "start":
     return _start(args, start)
@@ -246,6 +311,8 @@ def main() -> int:
     return _update(args, update)
   if args.command == "setup":
     return _setup()
+  if args.command == "seed":
+    return _seed(args, seed_serve if args.seed_command == "serve" else seed_fetch)
   return 2
 
 if __name__ == "__main__":

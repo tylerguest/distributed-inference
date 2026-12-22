@@ -1,11 +1,12 @@
 import json
 import socket
 import unittest
+from argparse import ArgumentParser, Namespace
 from pathlib import Path
 from struct import pack, unpack
 from threading import Barrier, Event, Thread
 from time import monotonic, monotonic_ns, sleep
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pool.node import (
   NodeClient,
@@ -529,6 +530,31 @@ class TestPeerForwarding(unittest.TestCase):
       self.assertLess(elapsed, 0.25)
     finally:
       self.restore_responder(self.servers[0])
+
+class TestNodeModelSeeding(unittest.TestCase):
+  def test_node_fetches_missing_model_from_seed_instead_of_hugging_face(self):
+    from pool.model import DEFAULT_MANIFEST
+
+    digest = "a" * 64
+    spec = StageSpec(StageAddress(1, digest, "first"), 0, 15, "tokens", "activations", 4, 8, 8, 4, "float32")
+    worker = Mock(hardware={"kind": "CPU", "name": "Test CPU"}, pid=901)
+    node = Mock(node_id="seeded-node", address=("127.0.0.1", 8765))
+    node.serve_forever.side_effect = KeyboardInterrupt
+    args = Namespace(gpu_contribution_bytes=None, gpu_contribution_mib=None, device="CPU", manifest=None,
+                     gguf=Path("seeded.gguf"), seed_from="127.0.0.1:8766", tls_ca=None, tls_cert=None, tls_key=None,
+                     allow_insecure_lan=False, range_index=0, settings_path=None, host="127.0.0.1", port=8765,
+                     node_id="seeded-node")
+    with patch("pool.model.add_tinygrad_path"), patch("pool.model.check_manifest", return_value=digest), \
+        patch("pool.model.ensure_model") as ensure_model, patch("pool.seed.fetch_model_from_seed") as fetch, \
+        patch("pool.runtime.cpu_specs", return_value=(spec,)), patch("pool.worker.start_worker", return_value=worker), \
+        patch("pool.node.nvidia_memory_usage", return_value=({}, [])), patch("pool.node.NodeServer", return_value=node):
+      from pool.node import _serve
+      self.assertEqual(_serve(args, ArgumentParser()), 0)
+    fetch.assert_called_once()
+    self.assertEqual(fetch.call_args.args[:3], (DEFAULT_MANIFEST, Path("seeded.gguf"), "127.0.0.1:8766"))
+    ensure_model.assert_not_called()
+    worker.shutdown.assert_not_called()
+    node.shutdown.assert_called_once()
 
 
 if __name__ == "__main__":

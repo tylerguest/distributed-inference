@@ -6,9 +6,34 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from pool.model import add_tinygrad_path, ensure_model, tinygrad_requirement
+from pool.model import add_tinygrad_path, artifact_piece_hashes, check_manifest, ensure_model, tinygrad_requirement
 
 class TestModelDownload(unittest.TestCase):
+  def test_manifest_verifies_piece_hashes_and_full_file_hash(self):
+    data = b"a" * 1024 + b"tail"
+    with tempfile.TemporaryDirectory() as temporary:
+      root = Path(temporary)
+      model_path, manifest_path = root / "model.gguf", root / "manifest.json"
+      model_path.write_bytes(data)
+      pieces = [data[:1024], data[1024:]]
+      manifest = {
+        "manifest_version": 1,
+        "worker_protocol_version": 1,
+        "model_id": "piece-test",
+        "artifact": {"sha256": hashlib.sha256(data).hexdigest(), "file_bytes": len(data), "piece_size_bytes": 1024,
+                     "piece_sha256": [hashlib.sha256(piece).hexdigest() for piece in pieces]},
+        "architecture": {"block_count": 1, "kv_heads": 1, "head_dim": 1},
+        "proof": {"max_context": 4, "batch_size": 1,
+                  "ranges": [{"start_block": 0, "end_block_exclusive": 1, "fp16_kv_bytes": 16}]},
+      }
+      manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+      self.assertEqual(artifact_piece_hashes(model_path, 1024), manifest["artifact"]["piece_sha256"])
+      self.assertEqual(check_manifest(manifest_path, model_path), hashlib.sha256(manifest_path.read_bytes()).hexdigest())
+      manifest["artifact"]["piece_sha256"][0] = "0" * 64
+      manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+      with self.assertRaisesRegex(ValueError, "piece SHA-256"):
+        check_manifest(manifest_path, model_path)
+
   def test_download_checks_pinned_size_and_hash_before_saving(self):
     data = b"small test model"
     with tempfile.TemporaryDirectory() as temporary:

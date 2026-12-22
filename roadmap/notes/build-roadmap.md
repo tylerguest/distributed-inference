@@ -193,10 +193,14 @@ Keep WebGPU/browser workers, cross-WAN tensor collectives, arbitrary model famil
 
 ## Immediate implementation order
 
-1. Continue Stage 8 with longer repeated benchmarks, multiple prompt lengths, and a breakdown of setup, worker service, transfer, and gateway costs. This is the active next action for the speed work.
-2. Keep a pure Stage 11 scheduler prototype moving with synthetic offers if useful, but do not enable live route changes until deterministic scheduler tests and Stage 10 session recovery are ready.
-3. Add Stage 9 peer weight seeding as an independent onboarding improvement; it does not need to block profiling or the offline scheduler.
-4. Complete Stage 10 recovery, then integrate Stage 11 route selection, followed by multi-session admission/batching and catalog/public-network work.
+1. Keep Stage 9's physical clean-cache gate open for the second PC. Its implementation and full-file loopback range load pass; the remote owner can run the
+   new first-use command when ready. This independent setup check must not block core work.
+2. Implement Stage 10 recovery against the deterministic reference. Rebuild a whole route after worker loss and lost replies before attempting targeted range
+   replay.
+3. Keep the Stage 11 scheduler pure and deterministic while Stage 10 is developed. Validate synthetic offers and measured cost predictions; enable live
+   admission-time routing only after recovery and route compatibility tests pass.
+4. Complete the Stage 8 live trace check when the local node owner can restart it, then make one measured hot-path change at a time. Follow with Stage 12
+   admission/batching and Stage 13–15 catalog, network, and service-quality gates.
 
 ## Related notes
 

@@ -41,8 +41,9 @@ sequence. Adding workers can make a model fit and can add capacity across separa
   not a speedup for a model that already fits on one card.
 - The `pool` console command, `pool setup`, owner-run `pool update`, and one-command node launcher exist. Updates use a clean local checkout of public `main`;
   there is no prebuilt wheel or staged rollback release yet.
-- Each node currently needs the full pinned GGUF file on disk, though it loads only its assigned range. P2P weight-piece seeding and automatic failed-range
-  replacement remain future work.
+- Stage 9 now has manifest-pinned piece hashes, a bounded direct seed service, and a multi-peer downloader with atomic cache publication. The clean second-PC
+  startup and ready-range acceptance gate is still pending; public seed discovery is a later catalog responsibility.
+- The current two-node route still has no automatic failed-range replacement.
 - Qwen3 0.6B, GLM, Kimi, browser/WebGPU workers, and 50 tokens/second are later goals, not first-proof requirements.
 
 ## 2. Architecture at a glance
@@ -402,17 +403,18 @@ first-stage activation grew from about 88 KB to 396 KB, but the residual did not
 interpreted as pure link time or bandwidth. First samples on previously unseen workloads also showed TTFT around 6.6 s before later samples settled near
 1.2–1.7 s; worker process startup was not measured, and the cause of this first-use delay still needs an isolated test.
 
-The measurements are recorded in `/tmp/pool-route-benchmark-repeat20.json`, `/tmp/pool-route-benchmark-short.json`, and
-`/tmp/pool-route-benchmark-long.json`. The 10- and 20-request distributions are better evidence than the earlier three-run sample, but are still from one
-pair of PCs and a short fixed output; repeat on additional runs and hardware before treating them as general performance expectations.
+The durable summary is in [the Stage 8 benchmark baseline](notes/benchmark-baseline.md). The raw JSON files were temporary and are no longer part of the
+evidence archive; retain a sanitized summary for each future before/after comparison. These 10- and 20-request distributions are better evidence than the
+earlier three-run sample, but they are still from one pair of PCs and a short fixed output.
 
 The node protocol already reuses a session-scoped TCP/TLS connection. The working tree now records downstream connect, send, and response-receive timing
 separately; regression tests pass, but the currently running first-range process predates that instrumentation. Restart that local node on the updated code,
 repeat the same prompts, then isolate first-use/JIT behavior, startup and session setup, and the large-prefill peer-call residual. Preserve the fewest feasible
 contiguous stages and balance their compute/link costs. Do not add GPUs or hops to a route that is slower than a local full-model worker when the model fits.
 
-**Gate:** a reproducible benchmark report separates startup, first-token and decode costs; every hot-path change shows before/after p50/p95 results and still
-matches the deterministic local reference. A speedup claim must state whether it improves one-chat latency or aggregate throughput.
+**Gate:** a reproducible benchmark report records the model and manifest digests, hardware, exact non-sensitive prompt or token-sequence hash, startup, first-
+token and decode costs, sample count, and p50/p95. Every hot-path change shows before/after results and still matches the deterministic local reference. A
+speedup claim must state whether it improves one-chat latency or aggregate throughput. Keep the summary in `roadmap/notes/` rather than relying on `/tmp`.
 
 ### Stage 9 — Add content-addressed model-weight seeding (independent setup track)
 
@@ -421,8 +423,17 @@ each piece and the full hash before atomically publishing a local cache entry; a
 bandwidth, and concurrency limits. Keep weight transfer separate from activation RPC and honor redistribution terms. This stage reduces setup friction and
 supports model availability; it is not a prerequisite for inference-path speed.
 
-**Gate:** a clean second node gets the exact pinned file from a seed peer, verifies the full hash, loads its range, and reports ready; corrupt/partial files
-never become ready offers.
+The initial implementation accepts a fixed comma-separated list of seed addresses and downloads independent pieces over at most four concurrent streams. It
+retries another listed peer when a source is unavailable or returns a bad piece. This is peer-to-peer artifact distribution, not token-parallel inference; it
+does not promise that one download gets faster just because more peers exist. The later directory stage can advertise seed offers and supply that peer list.
+
+**Local gate — passed 2026-12-21:** deterministic tests cover good and corrupt pieces, wrong-model requests, storage limits, atomic cleanup, peer fallback,
+unreachable peers, server concurrency, TLS policy, and pinned-manifest verification. The 144,811,072-byte artifact transferred over loopback as 139 pieces,
+passed its full hash check, and loaded CPU range `[15, 30)` as ready. The current manifest digest is `2d143bed47cdf85f244da220dfbd7e85541748eabed554e2a8e4f1088816ef37`.
+
+**Physical gate:** run the actual first-use command on the second PC with its model cache absent and one or more seed addresses. It must receive the pinned
+artifact, verify it, load its assigned range, and report ready. Keep this gate open until the remote node owner runs that updated command; a synthetic test is
+not evidence of a completed second-PC onboarding path.
 
 ### Stage 10 — Recover failed stages and repair routes
 
@@ -455,8 +466,9 @@ selection does not query a central service per token. Joining, replacement, and 
 publish it ready, direct new sessions to it, and only then retire an old provider. Use hysteresis and cooldown before rebalancing healthy ranges. Measure
 predicted route cost against observed requests before tuning the score. Keep public catalog traffic metadata-only.
 
-**Gate:** deterministic cases cover missing/overlapping ranges, ties, link changes, slow workers, replicas, and joins/leaves. Simulated and real offers produce
-complete routes, route scores reflect measured critical-path cost, and healthy sessions keep their KV state during placement changes.
+**Gate:** deterministic cases cover missing/overlapping ranges, ties, link changes, slow workers, replicas, joins/leaves, stale leases, and exhausted KV or
+worker capacity. Simulated and real offers produce complete routes, route scores reflect measured critical-path cost, and healthy sessions keep their KV state
+during placement changes.
 
 ### Stage 12 — Add admission control, multi-session scheduling, and batching
 
@@ -541,15 +553,14 @@ as Qwen3 after the small-model route is repeatable and the available hardware su
 
 ### Immediate implementation order
 
-1. Continue Stage 8: strengthen the two-node benchmark with enough repeated runs to report stable p50/p95, and isolate startup, session setup, prefill,
-   decode, serialization, transfer, gateway, and worker service costs. Change one hot-path component at a time and compare against the current local GPU
-   reference.
-2. Keep content-addressed weight seeding (Stage 9) as the next usability track. It removes the manual full-model copy step but is not a speed optimization
-   or a prerequisite for deterministic scheduler simulation.
-3. Implement Stage 10 recovery and then Stage 11's range-offer scheduler. Validate scheduler behavior first with deterministic synthetic offers, then compare
-   its cost predictions and route choices on the existing LAN pair.
-4. Add worker admission/batching, catalog, internet connectivity, and public-pool controls only after the fixed-route and scheduler behavior have clear
-   regression gates.
+1. Stage 9's implementation and full-file loopback gate are complete. Keep the physical clean-cache second-PC onboarding gate open for when its owner runs
+   the new command; it is an independent setup check and does not block the core recovery work.
+2. Implement Stage 10 recovery against the deterministic reference: whole-route re-prefill after worker loss or ambiguous reply, with no duplicate or skipped
+   streamed tokens. Add targeted range replay only after whole-route recovery is verified.
+3. Implement Stage 11's pure range-offer scheduler with synthetic offers. Cover stale leases, exhausted capacity, missing/overlapping ranges, slow stages,
+   expensive links, and peer churn before enabling live admission-time route selection.
+4. Continue Stage 8 profiling when the local node process can be restarted so the new connect/send/receive timing appears. Keep sanitized reports, change one
+   hot-path component at a time, then add Stage 12 admission/batching and Stage 13–15 catalog, network, and service-quality work behind their gates.
 
 ## 8. Supporting material
 

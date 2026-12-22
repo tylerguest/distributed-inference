@@ -853,7 +853,15 @@ def _serve(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     model_path = args.gguf or DEFAULT_MODEL_CACHE
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     add_tinygrad_path(manifest["tinygrad_commit"])
-    ensure_model(manifest_path, model_path)
+    if args.seed_from:
+      from pool.seed import fetch_model_from_seed
+      seed_tls = client_context(args.tls_cert, args.tls_key, args.tls_ca) if args.tls_ca else None
+      print(f"Fetching the pinned model from seed peer {args.seed_from}...", flush=True)
+      fetch_model_from_seed(manifest_path, model_path, args.seed_from, seed_tls, args.allow_insecure_lan,
+                            progress=lambda done, total: print(f"verified piece {done}/{total}", flush=True)
+                            if done == total or done % 16 == 0 else None)
+    else:
+      ensure_model(manifest_path, model_path)
     digest = check_manifest(manifest_path, model_path)
     from pool.runtime import cpu_specs
     from pool.worker import start_worker
@@ -923,6 +931,7 @@ def main(argv: list[str] | None = None) -> int:
   serve.add_argument("--device", default="CPU", help="tinygrad device, such as CPU or CUDA:PTX")
   serve.add_argument("--gpu-contribution-mib", type=int, help="maximum VRAM contribution budget for this GPU node, in MiB")
   serve.add_argument("--gpu-contribution-bytes", type=int, help=argparse.SUPPRESS)
+  serve.add_argument("--seed-from", help="comma-separated seed peers; fetch a missing pinned model")
   serve.add_argument("--settings-path", type=Path, help=argparse.SUPPRESS)
   serve.add_argument("--tls-ca", type=Path, help="CA certificate used to authenticate peers")
   serve.add_argument("--tls-cert", type=Path, help="this node's TLS certificate")

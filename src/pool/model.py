@@ -24,6 +24,33 @@ DEFAULT_MODEL_CACHE = Path.home() / ".cache" / "tinygrad" / "downloads" / "9bcac
 TINYGRAD_LOCK = _project_file("tinygrad.lock")
 MANIFEST_VERSION = 1
 WORKER_PROTOCOL_VERSION = 1
+DEFAULT_PIECE_SIZE = 1024 ** 2
+MAX_PIECE_SIZE = 4 * 1024 ** 2
+
+def artifact_piece_hashes(gguf: Path, piece_size_bytes: int = DEFAULT_PIECE_SIZE) -> list[str]:
+  if type(piece_size_bytes) is not int or not 1 <= piece_size_bytes <= MAX_PIECE_SIZE:
+    raise ValueError(f"piece size must be between 1 and {MAX_PIECE_SIZE} bytes")
+  hashes = []
+  with gguf.open("rb") as weights:
+    while block := weights.read(piece_size_bytes):
+      hashes.append(hashlib.sha256(block).hexdigest())
+  return hashes
+
+def _piece_definition(artifact: dict, expected_size: int) -> tuple[int, list[str]] | None:
+  if type(expected_size) is not int or expected_size < 1:
+    raise ValueError("artifact file size must be a positive integer")
+  piece_size = artifact.get("piece_size_bytes")
+  piece_hashes = artifact.get("piece_sha256")
+  if piece_size is None and piece_hashes is None:
+    return None
+  if type(piece_size) is not int or not 1 <= piece_size <= MAX_PIECE_SIZE or not isinstance(piece_hashes, list):
+    raise ValueError("artifact piece metadata is invalid")
+  expected_count = (expected_size + piece_size - 1) // piece_size
+  if len(piece_hashes) != expected_count or any(not isinstance(item, str) or len(item) != 64 or
+                                                any(char not in "0123456789abcdef" for char in item)
+                                                for item in piece_hashes):
+    raise ValueError("artifact piece hashes do not match its size")
+  return piece_size, piece_hashes
 
 def check_manifest(path: Path, gguf: Path) -> str:
   manifest_bytes = path.read_bytes()
@@ -56,10 +83,24 @@ def check_manifest(path: Path, gguf: Path) -> str:
 
   artifact = manifest["artifact"]
   expected_size, actual_size = artifact["file_bytes"], gguf.stat().st_size
+  if type(expected_size) is not int or expected_size < 1:
+    raise ValueError("artifact file size must be a positive integer")
   if actual_size != expected_size:
     raise ValueError(f"GGUF size mismatch: expected {expected_size} bytes, got {actual_size}")
-  with gguf.open("rb") as weights:
-    actual_hash = hashlib.file_digest(weights, "sha256").hexdigest()
+  piece_definition = _piece_definition(artifact, expected_size)
+  if piece_definition is None:
+    with gguf.open("rb") as weights:
+      actual_hash = hashlib.file_digest(weights, "sha256").hexdigest()
+  else:
+    piece_size, expected_pieces = piece_definition
+    digest, actual_pieces = hashlib.sha256(), []
+    with gguf.open("rb") as weights:
+      while block := weights.read(piece_size):
+        digest.update(block)
+        actual_pieces.append(hashlib.sha256(block).hexdigest())
+    actual_hash = digest.hexdigest()
+    if actual_pieces != expected_pieces:
+      raise ValueError("GGUF piece SHA-256 mismatch")
   if actual_hash != artifact["sha256"]:
     raise ValueError(f"GGUF SHA-256 mismatch: expected {artifact['sha256']}, got {actual_hash}")
   return hashlib.sha256(manifest_bytes).hexdigest()

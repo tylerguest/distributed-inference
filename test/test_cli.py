@@ -50,17 +50,20 @@ class TestNodeConfiguration(unittest.TestCase):
       pid_path = Path(temporary) / "node.pid"
       args = argparse.Namespace(range_index=1, gguf=Path("model.gguf"), manifest=None, host="0.0.0.0", port=None,
                                 node_id="node-b", device=None, gpu=True, gpu_contribution_mib=1024,
-                                tls_ca=None, tls_cert=None, tls_key=None, allow_insecure_lan=True)
+                                tls_ca=None, tls_cert=None, tls_key=None, allow_insecure_lan=True,
+                                seed_from="192.168.1.5:8766,192.168.1.6:8766")
       with patch("pool.cli._config_path", return_value=config_path), patch("pool.cli._pid_path", return_value=pid_path), \
           patch("pool.cli._running_node", return_value=None), patch("pool.cli.start_notifier"), \
           patch("pool.node.main", return_value=0) as node_main:
         self.assertEqual(_start(args, argparse.ArgumentParser()), 0)
       self.assertEqual(_read_config(config_path), {"range_index": 1, "gguf": "model.gguf", "host": "0.0.0.0", "node_id": "node-b",
                                                   "device": "CUDA:PTX", "gpu_contribution_bytes": 1024 * 1024 ** 2,
-                                                  "allow_insecure_lan": True, "port": 8765})
+                                                  "allow_insecure_lan": True, "seed_from": "192.168.1.5:8766,192.168.1.6:8766",
+                                                  "port": 8765})
       node_main.assert_called_once_with(["serve", "--range-index", "1", "--gguf", "model.gguf", "--host", "0.0.0.0",
                                          "--port", "8765", "--node-id", "node-b", "--device", "CUDA:PTX",
                                          "--gpu-contribution-bytes", str(1024 * 1024 ** 2), "--allow-insecure-lan",
+                                         "--seed-from", "192.168.1.5:8766,192.168.1.6:8766",
                                          "--settings-path", str(config_path)])
 
   def test_update_cannot_change_the_runtime_while_node_is_running(self):

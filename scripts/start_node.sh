@@ -11,6 +11,8 @@ range_index="$1"
 shift
 gpu_requested=0
 device_requested=0
+seed_from_requested=0
+custom_model_path=0
 node_options=()
 while (($#)); do
   case "$1" in
@@ -29,6 +31,36 @@ while (($#)); do
       ;;
     --device=*)
       device_requested=1
+      node_options+=("$1")
+      shift
+      ;;
+    --gguf)
+      if (($# < 2)); then
+        echo "--gguf needs a model file path." >&2
+        exit 2
+      fi
+      model_path_requested="$2"
+      custom_model_path=1
+      node_options+=("$1" "$2")
+      shift 2
+      ;;
+    --gguf=*)
+      model_path_requested="${1#*=}"
+      custom_model_path=1
+      node_options+=("$1")
+      shift
+      ;;
+    --seed-from)
+      if (($# < 2)); then
+        echo "--seed-from needs a seed peer address, such as 192.168.1.5:8766." >&2
+        exit 2
+      fi
+      seed_from_requested=1
+      node_options+=("$1" "$2")
+      shift 2
+      ;;
+    --seed-from=*)
+      seed_from_requested=1
       node_options+=("$1")
       shift
       ;;
@@ -110,10 +142,17 @@ if [[ ! -x "$venv/bin/pool" ]] || ! "$venv/bin/python" -c \
   "$venv/bin/python" -m pip install --editable "$root"
 fi
 
-model="$HOME/.cache/tinygrad/downloads/9bcac924d50f72942037584b89923d33"
+model="${model_path_requested:-$HOME/.cache/tinygrad/downloads/9bcac924d50f72942037584b89923d33}"
 if [[ ! -f "$model" ]]; then
-  echo "Downloading and checking SmolLM2 (first run only)..."
-  "$venv/bin/python" "$root/scripts/probe_model.py" --device CPU --prefill-tokens 1 --decode-tokens 1
+  if ((seed_from_requested)); then
+    echo "The node will fetch and verify SmolLM2 from its configured seed peer."
+  elif ((custom_model_path)); then
+    echo "The requested model file is missing. Provide --seed-from or download it to: $model" >&2
+    exit 1
+  else
+    echo "Downloading and checking SmolLM2 (first run only)..."
+    "$venv/bin/python" "$root/scripts/probe_model.py" --device CPU --prefill-tokens 1 --decode-tokens 1
+  fi
 fi
 
 case "$range_index" in

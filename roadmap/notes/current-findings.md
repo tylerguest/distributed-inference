@@ -98,9 +98,11 @@ Pool now has a tinygrad adapter for the pinned SmolLM2 range map, stage-local se
 forwarding, and an OpenAI-compatible gateway. The existing protocol and model tests establish this one-model path. `Tensor.shard()` and tinygrad's `--shard`
 remain tensor-parallel features; they are not the Pool layer pipeline.
 
-The remaining runtime work is to add verified model-piece seeding, bounded failure recovery, multi-session admission/batching, and dynamic route selection.
-Some model families have cross-layer state, loops, recurrent state, shared caches, or MoE/token-dependent behavior. Supporting arbitrary models and range maps
-is harder than splitting this simple Transformer, so keep the next scheduler work on the pinned manifest and add model families only behind their own tests.
+Stage 9 now implements verified model-piece seeding with fixed peer lists, bounded piece concurrency, and retries to another source. Its code and full pinned-
+model loopback test pass; the physical clean-cache second-PC onboarding gate remains open. The remaining core runtime work is bounded failure recovery,
+multi-session admission/batching, and dynamic route selection. Some model families have cross-layer state, loops, recurrent state, shared caches, or
+MoE/token-dependent behavior. Supporting arbitrary models and range maps is harder than splitting this simple Transformer, so keep the next scheduler work on
+the pinned manifest and add model families only behind their own tests.
 
 ### New remote and RDMA code in the pulled revision
 
@@ -193,10 +195,11 @@ Open networking questions include NAT traversal, direct peer connection establis
 ## 10. Suggested build sequence
 
 The staged implementation plan, including concrete work and exit gates, is in [the Pool implementation roadmap](build-roadmap.md). The local range split,
-coordinator, process protocol, gateway, and two-machine LAN route are implemented. The active step is strengthening the benchmark and optimizing the measured
-two-node hot path. Weight seeding is an independent onboarding track; stage recovery follows; then add Parallax-inspired range placement and admission-time
-route selection before batching and catalog/public-network work. Do not treat replicas as a single-chat speedup or make a throughput claim without separating
-per-chat latency from aggregate service capacity.
+coordinator, process protocol, gateway, and two-machine LAN route are implemented. Stage 8 has a repeated, instrumented benchmark baseline; its new trace fields
+still need a local node restart to appear in live measurements. Stage 9 has passing deterministic and full-file loopback checks, with the remote clean-cache
+startup gate still open. Next, implement Stage 10 recovery, then the Parallax-inspired range scheduler and admission-time route choice, followed by batching
+and catalog/public-network work. Do not treat replicas as a single-chat speedup or make a throughput claim without separating per-chat latency from aggregate
+service capacity.
 
 ## 11. Current open decisions
 
